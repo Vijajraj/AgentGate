@@ -1,0 +1,31 @@
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - AGENTGATE_DB_PATH=/data/agentgate.db
+      - AGENTGATE_MASTER_KEY=${AGENTGATE_MASTER_KEY:-dev-master-key-change-in-prod}
+      - AGENTGATE_TOKEN_SECRET=${AGENTGATE_TOKEN_SECRET:-dev-token-secret-change-in-prod}
+    volumes:
+      - agentgate_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - api
+
+volumes:
+  agentgate_data:
