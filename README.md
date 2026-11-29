@@ -40,7 +40,7 @@ Designed for SMEs and agencies with first-class Indian PII detection, tighten-on
 ### 5. Coding Agent & IDE Integrations (`agentgate-cli`)
 - **Two Enforcement Paths**:
   - **MCP Gateway**: Point Claude Code, Codex, Antigravity, or VS Code/Cursor/Windsurf at `/mcp/{agent_id}`.
-  - **Hooks + CLI (`agentgate-cli`)**: Local-first `PreToolUse` / `PostToolUse` hooks for built-in tools (shell, file edits, reads, web fetch) with `< 20 ms` local evaluation and optional cloud policy fallback.
+  - **Hooks + CLI (`agentgate-cli`)**: Local-first `PreToolUse` / `PostToolUse` hooks for built-in tools (shell, file edits, reads, web fetch) with fast local evaluation (asserted `< 20 ms` for the 8-case warm rule-pack suite in `tests/cli_hooks.rs`; actual latency depends on the machine) and optional cloud policy fallback.
 - **Coding-Agent Rule Pack**: Blocks destructive shell commands (`rm -rf ~/...`, `mkfs`, `dd`, force pushes to protected branches), protected credential paths (`.env`, `.ssh`, `id_rsa`, `.aws/credentials`, `.kube/config`, browser profiles), and self-modification of agent hooks/MCP configs; prompts approval for pipe-to-shell patterns; scans `PostToolUse` outputs for indirect prompt injection.
 - **Configurable Offline Failure Modes**: `dev_default`, `strict`, and `locked`.
 - **CLI Commands**: `agentgate-cli login`, `agentgate-cli hook --host <claude-code|codex>`, `agentgate-cli doctor`, and `agentgate-cli policy pull`.
@@ -169,7 +169,7 @@ Test suites in `tests/` (19 tests total):
 - `saas_compliance.rs`: OpenAPI schema, multi-tenancy, RBAC, idempotency (with payload-conflict detection), concurrent approvals, pagination, stateless rate limiting, webhook DLQ.
 - `mcp_and_oauth.rs`: JSON-RPC 2.0 conformance, stdio transport, full MCP gateway flow, first-run & rug-pull tool-poisoning quarantine, single-use argument-bound approvals, OAuth 2.1 PKCE & role-escalation guards.
 - `plugins_and_evals.rs`: Plugin manifest & path-traversal validation, lifecycle, credential sandboxing, responsive dark/light approval intent UI, AI evals and content benchmarks.
-- `cli_hooks.rs`: Coding-agent local rule pack (`< 20 ms`), `PostToolUse` injection detection, `claude-code`/`codex` adapters, and `dev_default`/`strict`/`locked` offline failure modes.
+- `cli_hooks.rs`: Coding-agent local rule pack (asserted `< 20 ms` warm in tests; actual latency depends on the machine), `PostToolUse` injection detection, `claude-code`/`codex` adapters, and `dev_default`/`strict`/`locked` offline failure modes.
 - `migrations_and_e2e.rs`: Legacy SQLite `ALTER TABLE` schema migrations, legacy v1 credential decryption & AES-256-GCM upgrade, live TCP HTTP E2E, and `agentgate-cli` subprocess tests.
 
 ---

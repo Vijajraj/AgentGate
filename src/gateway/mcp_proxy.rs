@@ -478,6 +478,130 @@ impl McpGateway {
         .await
     }
 
+    fn mcp_tool_error(rpc_id: Value, message: impl Into<String>) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "isError": true,
+                "content": [{ "type": "text", "text": message.into() }],
+            },
+        })
+    }
+
+    fn handle_tools_list(&self, tenant_id: &str, agent_id: &str, rpc_id: Value, policy: &PolicyDocument) -> Value {
+        let agent_policy = policy.agents.get(agent_id).cloned().unwrap_or_else(AgentPolicy::default);
+        let visible: Vec<Value> = self
+            .db
+            .list_tools_for_tenant(tenant_id)
+            .into_iter()
+            .filter(|t| t.status == "approved")
+            .filter(|t| {
+                agent_policy
+                    .tools
+                    .get(&t.tool_name)
+                    .map(|tp| tp.allow)
+                    .unwrap_or(agent_policy.default == DefaultAccess::Allow)
+            })
+            .map(|t| {
+                json!({
+                    "name": t.tool_name,
+                    "description": t.description,
+                    "inputSchema": serde_json::from_str::<Value>(&t.schema_json).unwrap_or_else(|_| json!({})),
+                })
+            })
+            .collect();
+        json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "tools": visible } })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_tools_call(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        rpc_id: Value,
+        params: &Value,
+        policy: &PolicyDocument,
+        session_id: Option<&str>,
+        approval_id: Option<&str>,
+    ) -> Value {
+        let Some(tool_name) = params.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            return json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": -32602, "message": "Invalid params: 'name' must be a non-empty string" } });
+        };
+        let arguments = match params.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": -32602, "message": "Invalid params: 'arguments' must be an object" } });
+            }
+        };
+
+        let decision = self
+            .evaluate_tool_call(tenant_id, agent_id, tool_name, &arguments, policy, session_id, approval_id)
+            .await;
+        match decision["verdict"].as_str().unwrap_or("block") {
+            "block" => {
+                let reasons = decision["reasons"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default();
+                return Self::mcp_tool_error(rpc_id, format!("Blocked by AgentGate: {reasons}"));
+            }
+            "approval_required" => {
+                let aid = decision["approval_id"].as_str().unwrap_or("");
+                let aurl = decision["approval_url"].as_str().unwrap_or("");
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("Approval required (id={aid}). Approve at {aurl}") }],
+                        "meta": { "code": "approval_required", "approval_id": aid, "approval_url": aurl },
+                    },
+                });
+            }
+            _ => {}
+        }
+
+        let Some(t) = self.db.get_tool_for_tenant(tenant_id, tool_name) else {
+            return Self::mcp_tool_error(rpc_id, format!("Upstream tool '{tool_name}' not registered"));
+        };
+        let upstream_res = match self
+            .rpc_upstream(&t.url, t.auth_encrypted.as_deref(), "tools/call", json!({ "name": tool_name, "arguments": arguments }))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::mcp_tool_error(rpc_id, format!("Upstream error: {e}")),
+        };
+
+        let mut result_obj = upstream_res.get("result").cloned().unwrap_or_else(|| json!({}));
+        if let Some(items) = result_obj.get("content").and_then(|c| c.as_array()) {
+            let mut flagged_reasons: Option<Vec<String>> = None;
+            for item in items {
+                if item.get("type").and_then(|v| v.as_str()) == Some("text") {
+                    if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                        let scan = self.guard.scan_tool_result(txt, policy);
+                        if scan.verdict == "block" {
+                            return Self::mcp_tool_error(rpc_id, "Tool result blocked by AgentGate (indirect injection detected)");
+                        }
+                        if scan.verdict == "flag" {
+                            flagged_reasons = Some(scan.reasons);
+                        }
+                    }
+                }
+            }
+            if let Some(reasons) = flagged_reasons {
+                if let Some(obj) = result_obj.as_object_mut() {
+                    let meta = obj.entry("meta").or_insert_with(|| json!({}));
+                    if let Some(meta_obj) = meta.as_object_mut() {
+                        meta_obj.insert("agentgate_flagged".into(), json!(reasons));
+                    }
+                }
+            }
+        }
+        json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result_obj })
+    }
+
     pub async fn handle_mcp_request(
         &self,
         tenant_id: &str,
@@ -505,11 +629,9 @@ impl McpGateway {
             }
         };
 
-        if method == "notifications/initialized" {
-            return None;
-        }
-        if method == "initialize" {
-            return Some(json!({
+        match method {
+            "notifications/initialized" => None,
+            "initialize" => Some(json!({
                 "jsonrpc": "2.0",
                 "id": rpc_id,
                 "result": {
@@ -517,141 +639,13 @@ impl McpGateway {
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "agentgate-mcp-proxy", "version": "0.2.0" },
                 },
-            }));
+            })),
+            "tools/list" => Some(self.handle_tools_list(tenant_id, agent_id, rpc_id, policy)),
+            "tools/call" => Some(
+                self.handle_tools_call(tenant_id, agent_id, rpc_id, &params, policy, session_id, approval_id)
+                    .await,
+            ),
+            _ => Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": -32601, "message": format!("Method not found: {method}") } })),
         }
-
-        let agent_policy = policy.agents.get(agent_id).cloned().unwrap_or_else(AgentPolicy::default);
-        if method == "tools/list" {
-            let visible: Vec<Value> = self
-                .db
-                .list_tools_for_tenant(tenant_id)
-                .into_iter()
-                .filter(|t| t.status == "approved")
-                .filter(|t| {
-                    agent_policy
-                        .tools
-                        .get(&t.tool_name)
-                        .map(|tp| tp.allow)
-                        .unwrap_or(agent_policy.default == DefaultAccess::Allow)
-                })
-                .map(|t| {
-                    json!({
-                        "name": t.tool_name,
-                        "description": t.description,
-                        "inputSchema": serde_json::from_str::<Value>(&t.schema_json).unwrap_or_else(|_| json!({})),
-                    })
-                })
-                .collect();
-            return Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "tools": visible } }));
-        }
-
-        if method == "tools/call" {
-            let Some(tool_name) = params.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                return Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": -32602, "message": "Invalid params: 'name' must be a non-empty string" } }));
-            };
-            let arguments = match params.get("arguments") {
-                None | Some(Value::Null) => json!({}),
-                Some(v) if v.is_object() => v.clone(),
-                Some(_) => {
-                    return Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": -32602, "message": "Invalid params: 'arguments' must be an object" } }));
-                }
-            };
-
-            let decision = self
-                .evaluate_tool_call(tenant_id, agent_id, tool_name, &arguments, policy, session_id, approval_id)
-                .await;
-            let verdict = decision["verdict"].as_str().unwrap_or("block");
-            if verdict == "block" {
-                let reasons = decision["reasons"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
-                    .unwrap_or_default();
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": rpc_id,
-                    "result": {
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("Blocked by AgentGate: {reasons}") }],
-                    },
-                }));
-            }
-            if verdict == "approval_required" {
-                let aid = decision["approval_id"].as_str().unwrap_or("");
-                let aurl = decision["approval_url"].as_str().unwrap_or("");
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": rpc_id,
-                    "result": {
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("Approval required (id={aid}). Approve at {aurl}") }],
-                        "meta": { "code": "approval_required", "approval_id": aid, "approval_url": aurl },
-                    },
-                }));
-            }
-
-            let target = self.db.get_tool_for_tenant(tenant_id, tool_name);
-            let Some(t) = target else {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": rpc_id,
-                    "result": { "isError": true, "content": [{ "type": "text", "text": format!("Upstream tool '{tool_name}' not registered") }] },
-                }));
-            };
-
-            let upstream_res = match self
-                .rpc_upstream(
-                    &t.url,
-                    t.auth_encrypted.as_deref(),
-                    "tools/call",
-                    json!({ "name": tool_name, "arguments": arguments }),
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "result": { "isError": true, "content": [{ "type": "text", "text": format!("Upstream error: {e}") }] },
-                    }));
-                }
-            };
-
-            let mut result_obj = upstream_res.get("result").cloned().unwrap_or_else(|| json!({}));
-            if let Some(items) = result_obj.get("content").and_then(|c| c.as_array()) {
-                let mut flagged_reasons: Option<Vec<String>> = None;
-                for item in items {
-                    if item.get("type").and_then(|v| v.as_str()) == Some("text") {
-                        if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
-                            let scan = self.guard.scan_tool_result(txt, policy);
-                            if scan.verdict == "block" {
-                                return Some(json!({
-                                    "jsonrpc": "2.0",
-                                    "id": rpc_id,
-                                    "result": {
-                                        "isError": true,
-                                        "content": [{ "type": "text", "text": "Tool result blocked by AgentGate (indirect injection detected)" }],
-                                    },
-                                }));
-                            }
-                            if scan.verdict == "flag" {
-                                flagged_reasons = Some(scan.reasons);
-                            }
-                        }
-                    }
-                }
-                if let Some(reasons) = flagged_reasons {
-                    if let Some(obj) = result_obj.as_object_mut() {
-                        let meta = obj.entry("meta").or_insert_with(|| json!({}));
-                        if let Some(meta_obj) = meta.as_object_mut() {
-                            meta_obj.insert("agentgate_flagged".into(), json!(reasons));
-                        }
-                    }
-                }
-            }
-            return Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result_obj }));
-        }
-
-        Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": -32601, "message": format!("Method not found: {method}") } }))
     }
 }

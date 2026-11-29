@@ -9,8 +9,9 @@ use agentgate::cli::rules::{
 
 #[test]
 fn test_local_coding_agent_rule_pack_and_latency() {
-    // Warm up one-time LazyLock regex compilation
-    let _ = evaluate_pre_tool_local("Read", &json!({ "file_path": "README.md" }));
+    // Warm up one-time LazyLock regex compilation across tool types
+    let _ = evaluate_pre_tool_local("Bash", &json!({ "command": "echo ok" }));
+    let _ = evaluate_pre_tool_local("Edit", &json!({ "file_path": "README.md" }));
     let t0 = Instant::now();
 
     // 1. Destructive shell commands blocked
