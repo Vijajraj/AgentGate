@@ -41,6 +41,7 @@ class Database:
                     id TEXT PRIMARY KEY,
                     tenant_id TEXT NOT NULL,
                     agent_id TEXT,
+                    role TEXT NOT NULL DEFAULT 'admin',
                     name TEXT NOT NULL,
                     key_prefix TEXT NOT NULL,
                     key_hash TEXT NOT NULL UNIQUE,
@@ -140,11 +141,59 @@ class Database:
                     active INTEGER NOT NULL DEFAULT 1,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                    id TEXT PRIMARY KEY,
+                    webhook_id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    tenant_id TEXT NOT NULL,
+                    idem_key TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, idem_key, method, path)
+                );
+                CREATE TABLE IF NOT EXISTS oauth_codes (
+                    code TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'agent',
+                    code_challenge TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS oauth_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    token_type TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE INDEX IF NOT EXISTS idx_tool_calls_tc ON tool_calls (tenant_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_approvals_ts ON approvals (tenant_id, status);
+                CREATE INDEX IF NOT EXISTS idx_wh_deliv_dlq ON webhook_deliveries (tenant_id, status);
                 """
             )
             self._conn.commit()
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(api_keys)").fetchall()}
+            if "role" not in cols:
+                cur.execute("ALTER TABLE api_keys ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")
+                self._conn.commit()
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Cursor]:
@@ -161,6 +210,16 @@ class Database:
         with self._lock:
             self._conn.close()
 
+    def create_tenant(self, name: str, tier: str = "free") -> dict[str, Any]:
+        tid = f"ten_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        with self._tx() as cur:
+            cur.execute(
+                "INSERT INTO tenants (id, name, tier, created_at) VALUES (?, ?, ?, ?)",
+                (tid, name, tier, now),
+            )
+        return {"id": tid, "name": name, "tier": tier, "created_at": now}
+
     def ensure_default_tenant_and_key(self, raw_key: str, tenant_id: str = "default") -> None:
         key_hash = hash_secret(raw_key)
         now = time.time()
@@ -171,8 +230,8 @@ class Database:
             )
             cur.execute(
                 """
-                INSERT OR IGNORE INTO api_keys (id, tenant_id, agent_id, name, key_prefix, key_hash, active, created_at)
-                VALUES (?, ?, NULL, ?, ?, ?, 1, ?)
+                INSERT OR IGNORE INTO api_keys (id, tenant_id, agent_id, role, name, key_prefix, key_hash, active, created_at)
+                VALUES (?, ?, NULL, 'admin', ?, ?, ?, 1, ?)
                 """,
                 (f"key_{uuid.uuid4().hex[:12]}", tenant_id, "bootstrap-admin", raw_key[:12], key_hash, now),
             )
@@ -181,20 +240,28 @@ class Database:
         key_hash = hash_secret(raw_key)
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, tenant_id, agent_id, name, key_prefix, active FROM api_keys WHERE key_hash = ? AND active = 1",
+                "SELECT id, tenant_id, agent_id, role, name, key_prefix, active FROM api_keys WHERE key_hash = ? AND active = 1",
                 (key_hash,),
             ).fetchone()
             return dict(row) if row else None
 
-    def create_api_key(self, tenant_id: str, name: str, key_prefix: str, key_hash: str, agent_id: str | None = None) -> dict[str, Any]:
+    def create_api_key(
+        self,
+        tenant_id: str,
+        name: str,
+        key_prefix: str,
+        key_hash: str,
+        agent_id: str | None = None,
+        role: str = "admin",
+    ) -> dict[str, Any]:
         kid = f"key_{uuid.uuid4().hex[:12]}"
         now = time.time()
         with self._tx() as cur:
             cur.execute(
-                "INSERT INTO api_keys (id, tenant_id, agent_id, name, key_prefix, key_hash, active, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
-                (kid, tenant_id, agent_id, name, key_prefix, key_hash, now),
+                "INSERT INTO api_keys (id, tenant_id, agent_id, role, name, key_prefix, key_hash, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                (kid, tenant_id, agent_id, role, name, key_prefix, key_hash, now),
             )
-        return {"id": kid, "tenant_id": tenant_id, "agent_id": agent_id, "name": name, "key_prefix": key_prefix}
+        return {"id": kid, "tenant_id": tenant_id, "agent_id": agent_id, "role": role, "name": name, "key_prefix": key_prefix}
 
     def revoke_api_key(self, tenant_id: str, key_id: str) -> bool:
         with self._tx() as cur:
@@ -485,7 +552,27 @@ class Database:
         tool_name: str | None = None,
         verdict: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
+        items, _ = self.query_audit_paginated(
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            tool_name=tool_name,
+            verdict=verdict,
+            limit=limit,
+            offset=offset,
+        )
+        return items
+
+    def query_audit_paginated(
+        self,
+        tenant_id: str,
+        agent_id: str | None = None,
+        tool_name: str | None = None,
+        verdict: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
         clauses = ["tenant_id = ?"]
         params: list[Any] = [tenant_id]
         if agent_id:
@@ -497,17 +584,86 @@ class Database:
         if verdict:
             clauses.append("verdict = ?")
             params.append(verdict)
-        params.append(limit)
-        sql = f"SELECT * FROM tool_calls WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?"
+        where = " AND ".join(clauses)
         with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
+            total = int(self._conn.execute(f"SELECT COUNT(*) FROM tool_calls WHERE {where}", params).fetchone()[0])
+            rows = self._conn.execute(
+                f"SELECT * FROM tool_calls WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
                 d["args_redacted"] = json.loads(d["args_redacted"])
                 d["reasons"] = json.loads(d["reasons"])
                 out.append(d)
-            return out
+            return out, total
+
+    def get_idempotency(self, tenant_id: str, idem_key: str, method: str, path: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status_code, response_json FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ? AND method = ? AND path = ?",
+                (tenant_id, idem_key, method, path),
+            ).fetchone()
+            if not row:
+                return None
+            return {"status_code": row["status_code"], "body": json.loads(row["response_json"])}
+
+    def save_idempotency(self, tenant_id: str, idem_key: str, method: str, path: str, status_code: int, body: Any) -> None:
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO idempotency_keys (tenant_id, idem_key, method, path, status_code, response_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (tenant_id, idem_key, method, path, status_code, json.dumps(body), time.time()),
+            )
+
+    def record_webhook_delivery(
+        self,
+        webhook_id: str,
+        tenant_id: str,
+        event: str,
+        url: str,
+        payload: str,
+        status: str,
+        attempts: int,
+        last_error: str | None = None,
+    ) -> str:
+        did = f"whd_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO webhook_deliveries (id, webhook_id, tenant_id, event, url, payload, status, attempts, last_error, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (did, webhook_id, tenant_id, event, url, payload, status, attempts, last_error, now, now),
+            )
+        return did
+
+    def list_webhook_dlq(self, tenant_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM webhook_deliveries WHERE tenant_id = ? AND status = 'dlq' ORDER BY created_at DESC",
+                (tenant_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_webhook_delivery(self, tenant_id: str, delivery_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM webhook_deliveries WHERE id = ? AND tenant_id = ?",
+                (delivery_id, tenant_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_webhook_delivery(self, delivery_id: str, status: str, attempts: int, last_error: str | None) -> None:
+        with self._tx() as cur:
+            cur.execute(
+                "UPDATE webhook_deliveries SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                (status, attempts, last_error, time.time(), delivery_id),
+            )
 
     def get_usage(self, tenant_id: str) -> list[dict[str, Any]]:
         with self._lock:

@@ -3,7 +3,7 @@
 ## Content Guard (L1-L2)
 - Injection detection rate: **90.0%** (9/10)
 - Benign false-positive rate: **0.0%** (0/10)
-- Scan latency p95: **0.03 ms**
+- Scan latency p95: **0.04 ms**
 
 ## Gateway Attack Suite
 | Attack Scenario | Mitigated |

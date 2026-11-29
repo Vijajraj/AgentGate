@@ -285,10 +285,20 @@ class McpGateway:
         policy: PolicyDocument,
         session_id: str | None = None,
         approval_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
+        if not isinstance(rpc_payload, dict) or rpc_payload.get("jsonrpc") != "2.0":
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"}}
         rpc_id = rpc_payload.get("id")
         method = rpc_payload.get("method")
-        params = rpc_payload.get("params") or {}
+        if not isinstance(method, str) or not method:
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32600, "message": "Invalid Request: missing method"}}
+        raw_params = rpc_payload.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": "Invalid params: must be an object"}}
+        params = raw_params or {}
+
+        if method == "notifications/initialized":
+            return None
 
         if method == "initialize":
             return {
@@ -321,8 +331,14 @@ class McpGateway:
             return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": visible}}
 
         if method == "tools/call":
-            tool_name = params.get("name", "")
-            arguments = params.get("arguments") or {}
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or not tool_name:
+                return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": "Invalid params: 'name' must be a non-empty string"}}
+            arguments = params.get("arguments")
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"}}
             decision = self.evaluate_tool_call(
                 tenant_id=tenant_id,
                 agent_id=agent_id,
