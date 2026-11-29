@@ -81,3 +81,41 @@ fn test_offline_failure_modes() {
     let locked = apply_failure_mode(FailureMode::Locked, "Read", "timeout");
     assert_eq!(locked.decision, HookDecision::Deny);
 }
+
+#[test]
+fn test_codex_plugin_and_marketplace_manifests() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let plugin: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("integrations/codex/plugin.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(plugin.get("hooks").is_none());
+    assert_eq!(plugin["mcpServers"], "./mcp.json");
+    assert_eq!(plugin["extensions"]["com.openai"]["hooks"], "./hooks/hooks.json");
+
+    let compat: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("integrations/codex/.codex-plugin/plugin.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(compat["name"], "agentgate");
+
+    let mcp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("integrations/codex/mcp.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp["mcpServers"]["agentgate"]["type"], "streamable-http");
+    assert_eq!(mcp["mcpServers"]["agentgate"]["bearer_token_env_var"], "AGENTGATE_API_KEY");
+
+    let hooks: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("integrations/codex/hooks/hooks.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hooks["hooks"]["PreToolUse"][0]["hooks"][0]["type"], "command");
+
+    let mkt: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".agents/plugins/marketplace.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mkt["plugins"][0]["source"]["path"], "./integrations/codex");
+}

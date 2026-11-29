@@ -1,9 +1,19 @@
 {
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "agentgate",
   "version": "0.2.0",
   "description": "AgentGate MCP gateway and tool hooks for Codex.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Vijajraj/AgentGate",
-  "hooks": "./hooks/hooks.json",
-  "mcpServers": "./mcp.json"
+  "mcpServers": "./mcp.json",
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/hooks.json",
+      "interface": {
+        "displayName": "AgentGate",
+        "shortDescription": "Guardrails and MCP action gate for Codex",
+        "longDescription": "Enforces local-first destructive command blocking, credential path protection, and MCP policy/approval checks."
+      }
+    }
+  }
 }

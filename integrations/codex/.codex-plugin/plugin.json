@@ -1,0 +1,13 @@
+{
+  "name": "agentgate",
+  "version": "0.2.0",
+  "description": "AgentGate MCP gateway and tool hooks for Codex.",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Vijajraj/AgentGate",
+  "mcpServers": "./mcp.json",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "AgentGate",
+    "shortDescription": "Guardrails and MCP action gate for Codex"
+  }
+}
