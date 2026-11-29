@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use url::Url;
@@ -358,13 +357,7 @@ impl McpGateway {
                 .await;
         }
 
-        let registered: HashMap<String, _> = self
-            .db
-            .list_tools_for_tenant(tenant_id)
-            .into_iter()
-            .map(|t| (t.tool_name.clone(), t))
-            .collect();
-        if let Some(reg) = registered.get(tool_name) {
+        if let Some(reg) = self.db.get_tool_for_tenant(tenant_id, tool_name) {
             if reg.status == "quarantined" {
                 return self
                     .finish_evaluation(
@@ -589,11 +582,7 @@ impl McpGateway {
                 }));
             }
 
-            let target = self
-                .db
-                .list_tools_for_tenant(tenant_id)
-                .into_iter()
-                .find(|t| t.tool_name == tool_name);
+            let target = self.db.get_tool_for_tenant(tenant_id, tool_name);
             let Some(t) = target else {
                 return Some(json!({
                     "jsonrpc": "2.0",

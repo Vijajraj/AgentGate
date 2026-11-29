@@ -384,6 +384,30 @@ impl Database {
         .collect()
     }
 
+    pub fn get_tool_for_tenant(&self, tenant_id: &str, tool_name: &str) -> Option<ToolRegistryEntry> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT tr.upstream_id, tr.tool_name, tr.description, tr.schema_json, tr.status, u.url, u.auth_encrypted
+             FROM tool_registry tr JOIN upstreams u ON u.id = tr.upstream_id
+             WHERE u.tenant_id = ?1 AND u.active = 1 AND tr.tool_name = ?2
+             LIMIT 1",
+            params![tenant_id, tool_name],
+            |r| {
+                Ok(ToolRegistryEntry {
+                    upstream_id: r.get(0)?,
+                    tool_name: r.get(1)?,
+                    description: r.get(2)?,
+                    schema_json: r.get(3)?,
+                    status: r.get(4)?,
+                    url: r.get(5)?,
+                    auth_encrypted: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
     pub fn approve_quarantined_tool(&self, tenant_id: &str, upstream_id: &str, tool_name: &str) -> bool {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -698,43 +722,57 @@ impl Database {
         offset: usize,
     ) -> (Vec<ToolCallRecord>, usize) {
         let conn = self.conn.lock().unwrap();
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tool_calls
+                 WHERE tenant_id = ?1
+                   AND (?2 IS NULL OR agent_id = ?2)
+                   AND (?3 IS NULL OR tool_name = ?3)
+                   AND (?4 IS NULL OR verdict = ?4)",
+                params![tenant_id, agent_id, tool_name, verdict],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
         let mut stmt = conn
             .prepare(
                 "SELECT id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, verdict, risk, reasons, approval_id, latency_ms, created_at
-                 FROM tool_calls WHERE tenant_id = ?1 ORDER BY created_at DESC",
+                 FROM tool_calls
+                 WHERE tenant_id = ?1
+                   AND (?2 IS NULL OR agent_id = ?2)
+                   AND (?3 IS NULL OR tool_name = ?3)
+                   AND (?4 IS NULL OR verdict = ?4)
+                 ORDER BY created_at DESC
+                 LIMIT ?5 OFFSET ?6",
             )
             .unwrap();
-        let all: Vec<ToolCallRecord> = stmt
-            .query_map(params![tenant_id], |r| {
-                let args_s: String = r.get(6)?;
-                let reasons_s: String = r.get(9)?;
-                Ok(ToolCallRecord {
-                    id: r.get(0)?,
-                    tenant_id: r.get(1)?,
-                    agent_id: r.get(2)?,
-                    session_id: r.get(3)?,
-                    tool_name: r.get(4)?,
-                    args_hash: r.get(5)?,
-                    args_redacted: serde_json::from_str(&args_s).unwrap_or(Value::Null),
-                    verdict: r.get(7)?,
-                    risk: r.get(8)?,
-                    reasons: serde_json::from_str(&reasons_s).unwrap_or_default(),
-                    approval_id: r.get(10)?,
-                    latency_ms: r.get(11)?,
-                    created_at: r.get(12)?,
-                })
-            })
+        let page: Vec<ToolCallRecord> = stmt
+            .query_map(
+                params![tenant_id, agent_id, tool_name, verdict, limit as i64, offset as i64],
+                |r| {
+                    let args_s: String = r.get(6)?;
+                    let reasons_s: String = r.get(9)?;
+                    Ok(ToolCallRecord {
+                        id: r.get(0)?,
+                        tenant_id: r.get(1)?,
+                        agent_id: r.get(2)?,
+                        session_id: r.get(3)?,
+                        tool_name: r.get(4)?,
+                        args_hash: r.get(5)?,
+                        args_redacted: serde_json::from_str(&args_s).unwrap_or(Value::Null),
+                        verdict: r.get(7)?,
+                        risk: r.get(8)?,
+                        reasons: serde_json::from_str(&reasons_s).unwrap_or_default(),
+                        approval_id: r.get(10)?,
+                        latency_ms: r.get(11)?,
+                        created_at: r.get(12)?,
+                    })
+                },
+            )
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|rec| {
-                agent_id.map_or(true, |a| rec.agent_id == a)
-                    && tool_name.map_or(true, |t| rec.tool_name == t)
-                    && verdict.map_or(true, |v| rec.verdict == v)
-            })
             .collect();
-        let total = all.len();
-        let page = all.into_iter().skip(offset).take(limit).collect();
-        (page, total)
+        (page, total as usize)
     }
 
     pub fn get_usage(&self, tenant_id: &str) -> Vec<UsageRecord> {

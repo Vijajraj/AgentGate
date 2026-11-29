@@ -62,23 +62,42 @@ bench/                    # Published benchmark results
 
 ---
 
-## Quickstart
+## Quickstart (No Docker Required)
 
-### Run Locally (HTTP Server)
+AgentGate compiles to a single standalone native binary with embedded SQLite (zero external database or container runtime needed).
+
+### 1. Run Locally (Development)
 
 ```bash
 cargo run --release
 ```
 
-Default listen address: `0.0.0.0:8000`.
+By default in `dev` mode (`AGENTGATE_ENV=dev`), the server binds to `http://127.0.0.1:8000`.
 
-### Run in MCP Stdio Mode
+### 2. Build Standalone Binary (Production / Direct Deployment)
 
 ```bash
-cargo run --release -- --stdio
+cargo build --release
 ```
 
-### Run with Docker Compose
+Run the compiled binary directly (`./target/release/agentgate` on Linux/macOS or `.\target\release\agentgate.exe` on Windows):
+
+```bash
+export AGENTGATE_ENV=production
+export AGENTGATE_LISTEN=0.0.0.0:8000
+export AGENTGATE_MASTER_KEY="your-random-32-char-master-key"
+export AGENTGATE_TOKEN_SECRET="your-random-32-char-token-secret"
+export AGENTGATE_BOOTSTRAP_KEY="your-random-32-char-admin-key"
+./target/release/agentgate
+```
+
+### 3. Run in MCP Stdio Mode
+
+```bash
+./target/release/agentgate --stdio
+```
+
+### 4. Optional: Docker Compose
 
 ```bash
 cd deploy
