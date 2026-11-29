@@ -156,21 +156,35 @@ impl AdminService {
             .approvals
             .resolve_token(signed_token)
             .ok_or_else(|| "<h1>Invalid or expired approval link</h1>".to_string())?;
+        let apr = self
+            .db
+            .get_approval_by_id(&aid)
+            .ok_or_else(|| "<h1>Approval request not found</h1>".to_string())?;
         let safe_token = html_escape(signed_token);
         let safe_aid = html_escape(&aid);
+        let safe_agent = html_escape(&apr.agent_id);
+        let safe_tool = html_escape(&apr.tool_name);
+        let safe_reason = html_escape(&apr.risk_reason);
+        let safe_args = html_escape(&serde_json::to_string_pretty(&apr.args_redacted).unwrap_or_default());
         Ok(format!(
             r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>
               :root {{ color-scheme: light dark; --bg:#ffffff; --fg:#111827; --card:#f9fafb; --border:#e5e7eb; }}
               @media (prefers-color-scheme: dark) {{ :root {{ --bg:#0f172a; --fg:#f8fafc; --card:#1e293b; --border:#334155; }} }}
-              body {{ font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg); max-width:480px; margin:32px auto; padding:16px; }}
+              body {{ font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg); max-width:520px; margin:32px auto; padding:16px; }}
               .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px; }}
+              pre {{ background:rgba(128,128,128,0.12); padding:10px; border-radius:8px; overflow-x:auto; font-size:13px; }}
               button {{ padding:10px 20px; border:0; border-radius:8px; color:#fff; cursor:pointer; font-weight:600; }}
               .approve {{ background:#16a34a; }} .deny {{ background:#dc2626; margin-left:8px; }}
             </style></head>
             <body><div class="card">
             <h2>AgentGate Approval Request</h2>
-            <p>Approval ID: <code>{safe_aid}</code></p>
+            <p><strong>Approval ID:</strong> <code>{safe_aid}</code></p>
+            <p><strong>Agent:</strong> <code>{safe_agent}</code></p>
+            <p><strong>Tool:</strong> <code>{safe_tool}</code></p>
+            <p><strong>Reason:</strong> {safe_reason}</p>
+            <p><strong>Redacted Arguments:</strong></p>
+            <pre>{safe_args}</pre>
             <form method="post" action="/a/{safe_token}">
               <button class="approve" name="decision" value="approve">Approve</button>
               <button class="deny" name="decision" value="deny">Deny</button>

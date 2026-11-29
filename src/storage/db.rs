@@ -11,6 +11,40 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..12])
 }
 
+fn map_tool_entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ToolRegistryEntry> {
+    Ok(ToolRegistryEntry {
+        upstream_id: r.get(0)?,
+        tool_name: r.get(1)?,
+        description: r.get(2)?,
+        schema_json: r.get(3)?,
+        status: r.get(4)?,
+        url: r.get(5)?,
+        auth_encrypted: r.get(6)?,
+    })
+}
+
+fn map_approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
+    let args_str: String = r.get(6)?;
+    Ok(ApprovalRecord {
+        id: r.get(0)?,
+        tenant_id: r.get(1)?,
+        tool_call_id: r.get(2)?,
+        agent_id: r.get(3)?,
+        tool_name: r.get(4)?,
+        args_hash: r.get(5)?,
+        args_redacted: serde_json::from_str(&args_str).unwrap_or(Value::Null),
+        risk_reason: r.get(7)?,
+        status: r.get(8)?,
+        requested_at: r.get(9)?,
+        expires_at: r.get(10)?,
+        decided_at: r.get(11)?,
+        decided_by: r.get(12)?,
+        note: r.get(13)?,
+        consumed: r.get::<_, i64>(14)? != 0,
+        already_decided: false,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthContext {
     pub id: String,
@@ -316,6 +350,7 @@ impl Database {
         .unwrap_or(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_tool_registry(
         &self,
         upstream_id: &str,
@@ -324,6 +359,7 @@ impl Database {
         schema_json: &str,
         desc_hash: &str,
         schema_hash: &str,
+        initial_status: &str,
     ) -> Value {
         let now = now_unix_secs();
         let conn = self.conn.lock().unwrap();
@@ -340,15 +376,19 @@ impl Database {
             None => {
                 conn.execute(
                     "INSERT INTO tool_registry (id, upstream_id, tool_name, description, schema_json, description_hash, schema_hash, status, first_seen_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'approved', ?8, ?8)",
-                    params![new_id("tool"), upstream_id, tool_name, description, schema_json, desc_hash, schema_hash, now],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                    params![new_id("tool"), upstream_id, tool_name, description, schema_json, desc_hash, schema_hash, initial_status, now],
                 )
                 .unwrap();
-                serde_json::json!({ "tool_name": tool_name, "status": "approved", "changed": false })
+                serde_json::json!({ "tool_name": tool_name, "status": initial_status, "changed": false })
             }
             Some((eid, old_dh, old_sh, old_status)) => {
                 let changed = old_dh != desc_hash || old_sh != schema_hash;
-                let new_status = if changed { "quarantined".to_string() } else { old_status };
+                let new_status = if changed || initial_status == "quarantined" {
+                    "quarantined".to_string()
+                } else {
+                    old_status
+                };
                 conn.execute(
                     "UPDATE tool_registry SET description = ?1, schema_json = ?2, description_hash = ?3, schema_hash = ?4, status = ?5, updated_at = ?6 WHERE id = ?7",
                     params![description, schema_json, desc_hash, schema_hash, new_status, now, eid],
@@ -368,20 +408,10 @@ impl Database {
                  WHERE u.tenant_id = ?1 AND u.active = 1",
             )
             .unwrap();
-        stmt.query_map(params![tenant_id], |r| {
-            Ok(ToolRegistryEntry {
-                upstream_id: r.get(0)?,
-                tool_name: r.get(1)?,
-                description: r.get(2)?,
-                schema_json: r.get(3)?,
-                status: r.get(4)?,
-                url: r.get(5)?,
-                auth_encrypted: r.get(6)?,
-            })
-        })
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+        stmt.query_map(params![tenant_id], map_tool_entry_row)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
     }
 
     pub fn get_tool_for_tenant(&self, tenant_id: &str, tool_name: &str) -> Option<ToolRegistryEntry> {
@@ -392,17 +422,7 @@ impl Database {
              WHERE u.tenant_id = ?1 AND u.active = 1 AND tr.tool_name = ?2
              LIMIT 1",
             params![tenant_id, tool_name],
-            |r| {
-                Ok(ToolRegistryEntry {
-                    upstream_id: r.get(0)?,
-                    tool_name: r.get(1)?,
-                    description: r.get(2)?,
-                    schema_json: r.get(3)?,
-                    status: r.get(4)?,
-                    url: r.get(5)?,
-                    auth_encrypted: r.get(6)?,
-                })
-            },
+            map_tool_entry_row,
         )
         .optional()
         .unwrap_or(None)
@@ -545,6 +565,18 @@ impl Database {
             consumed: false,
             already_decided: false,
         }
+    }
+
+    pub fn get_approval_by_id(&self, approval_id: &str) -> Option<ApprovalRecord> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_hash, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note, consumed
+             FROM approvals WHERE id = ?1",
+            params![approval_id],
+            map_approval_row,
+        )
+        .optional()
+        .unwrap_or(None)
     }
 
     pub fn list_approvals(&self, tenant_id: &str, status: Option<&str>) -> Vec<ApprovalRecord> {

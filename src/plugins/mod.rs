@@ -60,6 +60,9 @@ impl Validate for PluginManifest {
     }
 }
 
+static RE_CRED_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_-]{1,64}$").unwrap());
+
 pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
     if !RE_ID.is_match(&manifest.id) {
         return Err("Plugin id must be lowercase alphanumeric/hyphen/underscore (3-49 chars)".into());
@@ -70,8 +73,16 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
     if !RE_SEMVER.is_match(&manifest.version) {
         return Err("Plugin version must be valid semver".into());
     }
-    if manifest.entrypoint.is_empty() {
-        return Err("Plugin entrypoint is required".into());
+    if manifest.entrypoint.is_empty()
+        || manifest.entrypoint.contains("..")
+        || manifest.entrypoint.starts_with('/')
+        || manifest.entrypoint.contains('\\')
+        || manifest.entrypoint.contains('\0')
+    {
+        return Err("Plugin entrypoint must be a safe relative path without traversal".into());
+    }
+    if !manifest.requires_auth && manifest.sandbox_mode == SandboxMode::Strict {
+        return Err("Strict sandbox plugins must require authentication".into());
     }
     for p in &manifest.permissions {
         if !ALLOWED_PERMISSIONS.contains(&p.as_str()) {
@@ -162,6 +173,9 @@ impl PluginManager {
     }
 
     pub fn store_credential(&mut self, plugin_id: &str, key: &str, value: &str) -> Result<(), String> {
+        if !RE_CRED_KEY.is_match(key) {
+            return Err("Invalid credential key name".into());
+        }
         self.check_permission(plugin_id, "credentials:own")?;
         let blob = encrypt_secret(value, &format!("{}:{plugin_id}", self.master_key));
         self.plugins

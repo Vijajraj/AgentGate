@@ -175,10 +175,17 @@ impl McpGateway {
             let schema_str = canonical_json(&schema_val);
             let desc_hash = hash_secret(desc);
             let schema_hash = hash_secret(&schema_str);
+            let (inj_score, _) = score_injection(desc);
+            let sec_hits = detect_secrets(desc);
+            let initial_status = if inj_score >= 0.70 || !sec_hits.is_empty() {
+                "quarantined"
+            } else {
+                "approved"
+            };
             let entry = self
                 .db
-                .upsert_tool_registry(upstream_id, name, desc, &schema_str, &desc_hash, &schema_hash);
-            if entry.get("changed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                .upsert_tool_registry(upstream_id, name, desc, &schema_str, &desc_hash, &schema_hash, initial_status);
+            if entry.get("changed").and_then(|v| v.as_bool()).unwrap_or(false) || initial_status == "quarantined" {
                 self.approvals
                     .emit_webhook(
                         tenant_id,

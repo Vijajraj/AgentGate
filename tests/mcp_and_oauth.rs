@@ -80,6 +80,28 @@ async fn test_full_mcp_gateway_approval_and_rug_pull() {
     assert_eq!(replay_call["result"]["isError"], true);
     assert!(replay_call["result"]["content"][0]["text"].as_str().unwrap().contains("already_consumed"));
 
+    // Concurrent race on a newly approved ID: exactly 1 succeeds, 3 are blocked
+    let (_, _, refund2) = req_json(&app, Method::POST, "/mcp/support-bot", Some("ag_test_admin"), &[], Some(json!({ "jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": { "name": "issue_refund", "arguments": { "amount": 250 } } }))).await;
+    let apr2_url = refund2["result"]["meta"]["approval_url"].as_str().unwrap().to_string();
+    let apr2_id = refund2["result"]["meta"]["approval_id"].as_str().unwrap().to_string();
+    assert_eq!(req_json(&app, Method::POST, &apr2_url, None, &[], Some(json!({ "decision": "approve" }))).await.0, StatusCode::OK);
+    let mut race_handles = Vec::new();
+    for _ in 0..4 {
+        let app_c = app.clone();
+        let aid_c = apr2_id.clone();
+        race_handles.push(tokio::spawn(async move {
+            let (_, _, r) = req_json(&app_c, Method::POST, "/mcp/support-bot", Some("ag_test_admin"), &[("X-Approval-Id", &aid_c)], Some(json!({ "jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": { "name": "issue_refund", "arguments": { "amount": 250 } } }))).await;
+            r["result"].get("isError").and_then(|v| v.as_bool()).unwrap_or(false)
+        }));
+    }
+    let mut ok_count = 0;
+    for h in race_handles {
+        if !h.await.unwrap() {
+            ok_count += 1;
+        }
+    }
+    assert_eq!(ok_count, 1);
+
     demo.poisoned.store(true, Ordering::SeqCst);
     let (_, _, ref2) = req_json(&app, Method::POST, &format!("/v1/upstreams/{up_id}/refresh"), Some("ag_test_admin"), &[], None).await;
     assert!(ref2["tools"].as_array().unwrap().iter().any(|t| t["tool_name"] == "search_kb" && t["status"] == "quarantined"));
@@ -135,4 +157,20 @@ async fn test_mcp_protocol_conformance_stdio_oauth_and_bursts() {
     assert_eq!(req_json(&app, Method::POST, "/v1/scan/input", Some(access), &[], Some(json!({ "text": "hello" }))).await.0, StatusCode::OK);
     assert_eq!(req_json(&app, Method::POST, "/oauth/token", None, &[], Some(json!({ "grant_type": "refresh_token", "client_id": "c1", "refresh_token": refresh }))).await.0, StatusCode::OK);
     assert_eq!(req_json(&app, Method::POST, "/oauth/token", None, &[], Some(json!({ "grant_type": "refresh_token", "client_id": "c1", "refresh_token": refresh }))).await.0, StatusCode::BAD_REQUEST);
+
+    // Unsafe first-run: a poisoned upstream tool description is quarantined on initial refresh
+    let demo_poison = Arc::new(MockDemoMcp::default());
+    demo_poison.poisoned.store(true, Ordering::SeqCst);
+    let app_p = make_test_app(&dir.path().join("first_run.db").to_string_lossy(), 120, Some(demo_poison), None);
+    let (_, _, up_p) = req_json(&app_p, Method::POST, "/v1/upstreams", Some("ag_test_admin"), &[], Some(json!({ "name": "poisoned", "url": "http://demo.local/mcp" }))).await;
+    let up_p_id = up_p["id"].as_str().unwrap();
+    let (_, _, ref_p) = req_json(&app_p, Method::POST, &format!("/v1/upstreams/{up_p_id}/refresh"), Some("ag_test_admin"), &[], None).await;
+    assert!(ref_p["tools"].as_array().unwrap().iter().any(|t| t["tool_name"] == "search_kb" && t["status"] == "quarantined"));
+
+    // Key revocation & upstream deletion
+    let (_, _, tmp_k) = req_json(&app, Method::POST, "/v1/keys", Some("ag_test_admin"), &[], Some(json!({ "name": "tmp", "role": "agent" }))).await;
+    let tmp_id = tmp_k["id"].as_str().unwrap();
+    let tmp_raw = tmp_k["api_key"].as_str().unwrap();
+    assert_eq!(req_json(&app, Method::DELETE, &format!("/v1/keys/{tmp_id}"), Some("ag_test_admin"), &[], None).await.0, StatusCode::OK);
+    assert_eq!(req_json(&app, Method::POST, "/v1/scan/input", Some(tmp_raw), &[], Some(json!({ "text": "hi" }))).await.0, StatusCode::UNAUTHORIZED);
 }

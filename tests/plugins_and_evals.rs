@@ -56,9 +56,16 @@ fn test_plugin_lifecycle_sandbox_and_marketplace() {
     let mut bad_ver = valid.clone();
     bad_ver.version = "v1".into();
     assert!(validate_manifest(&bad_ver).is_err());
-    let mut bad_perm = valid;
+    let mut bad_perm = valid.clone();
     bad_perm.permissions = vec!["root:shell".into()];
     assert!(validate_manifest(&bad_perm).is_err());
+    let mut bad_entry = valid.clone();
+    bad_entry.entrypoint = "../escape.sh".into();
+    assert!(validate_manifest(&bad_entry).is_err());
+    let mut bad_no_auth = valid;
+    bad_no_auth.requires_auth = false;
+    assert!(validate_manifest(&bad_no_auth).is_err());
+    assert!(mgr.store_credential("slack-approvals", "bad/key", "val").is_err());
 }
 
 #[tokio::test]
@@ -75,6 +82,9 @@ async fn test_approval_ui_responsive_and_dark_light_mode() {
     let html = body.as_str().unwrap();
     assert!(html.contains(r#"name="viewport""#));
     assert!(html.contains("prefers-color-scheme: dark"));
+    assert!(html.contains("<code>b</code>"));
+    assert!(html.contains("<code>pay</code>"));
+    assert!(html.contains("high_risk_tool:pay"));
 }
 
 #[tokio::test]
