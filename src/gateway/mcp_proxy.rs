@@ -30,7 +30,7 @@ impl Default for ReqwestRpcClient {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
-                .unwrap(),
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }
@@ -452,7 +452,7 @@ impl McpGateway {
                     timeout_s,
                 )
                 .await;
-            let apr_id = apr["id"].as_str().unwrap().to_string();
+            let apr_id = apr["id"].as_str().unwrap_or("").to_string();
             return self
                 .finish_evaluation(
                     t0, &call_id, tenant_id, agent_id, session_id, tool_name, &args_hash, &args_redacted,
@@ -574,6 +574,9 @@ impl McpGateway {
             Err(e) => return Self::mcp_tool_error(rpc_id, format!("Upstream error: {e}")),
         };
 
+        if let Some(err) = upstream_res.get("error") {
+            return json!({ "jsonrpc": "2.0", "id": rpc_id, "error": err });
+        }
         let mut result_obj = upstream_res.get("result").cloned().unwrap_or_else(|| json!({}));
         if let Some(items) = result_obj.get("content").and_then(|c| c.as_array()) {
             let mut flagged_reasons: Option<Vec<String>> = None;
@@ -629,8 +632,11 @@ impl McpGateway {
             }
         };
 
+        if method.starts_with("notifications/") || !obj.contains_key("id") {
+            return None;
+        }
         match method {
-            "notifications/initialized" => None,
+            "ping" => Some(json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} })),
             "initialize" => Some(json!({
                 "jsonrpc": "2.0",
                 "id": rpc_id,

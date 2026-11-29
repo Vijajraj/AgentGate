@@ -133,7 +133,7 @@ async fn get_policy_endpoint(
     AuthUser(auth): AuthUser,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    require_role(&auth, &["admin", "operator", "readonly"])?;
+    require_role(&auth, &["admin", "operator", "readonly", "agent"])?;
     Ok(Json(state.admin_service.get_policy(&auth.tenant_id, &name)))
 }
 

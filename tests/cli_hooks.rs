@@ -119,4 +119,32 @@ fn test_codex_plugin_and_marketplace_manifests() {
     )
     .unwrap();
     assert_eq!(mkt["plugins"][0]["source"]["path"], "./integrations/codex");
+
+    // Claude Code root marketplace + plugin manifest
+    let cc_mkt: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".claude-plugin/marketplace.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cc_mkt["plugins"][0]["source"], "./integrations/claude-code");
+
+    let cc_plugin: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("integrations/claude-code/.claude-plugin/plugin.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cc_plugin["name"], "agentgate");
+
+    let cc_mcp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("integrations/claude-code/.mcp.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cc_mcp["mcpServers"]["agentgate"]["type"], "http");
+
+    let ag_mcp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("integrations/antigravity/mcp_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ag_mcp["mcpServers"]["agentgate"]["serverUrl"].as_str().unwrap().ends_with("/mcp/antigravity"));
+
+    // VS Code compiled entrypoint exists
+    assert!(root.join("integrations/vscode/out/extension.js").exists());
 }

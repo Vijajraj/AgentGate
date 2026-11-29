@@ -50,7 +50,8 @@ pub fn save_config(cfg: &CliConfig) -> std::io::Result<PathBuf> {
     let dir = agentgate_dir();
     fs::create_dir_all(&dir)?;
     let path = dir.join("config.json");
-    fs::write(&path, serde_json::to_string_pretty(cfg).unwrap())?;
+    let body = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
+    fs::write(&path, body)?;
     Ok(path)
 }
 
@@ -58,7 +59,8 @@ pub fn save_policy_cache(policy: &Value) -> std::io::Result<PathBuf> {
     let dir = agentgate_dir();
     fs::create_dir_all(&dir)?;
     let path = dir.join("policy.json");
-    fs::write(&path, serde_json::to_string_pretty(policy).unwrap())?;
+    let body = serde_json::to_string_pretty(policy).map_err(std::io::Error::other)?;
+    fs::write(&path, body)?;
     Ok(path)
 }
 
@@ -91,5 +93,7 @@ pub fn put_cached_decision(key: &str, decision: &str, reason: &str, ttl_s: f64) 
             expires_at: now + ttl_s,
         },
     );
-    let _ = fs::write(path, serde_json::to_string(&map).unwrap());
+    if let Ok(serialized) = serde_json::to_string(&map) {
+        let _ = fs::write(path, serialized);
+    }
 }

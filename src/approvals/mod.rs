@@ -24,7 +24,7 @@ impl Default for ReqwestWebhookSender {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(2))
                 .build()
-                .unwrap(),
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }

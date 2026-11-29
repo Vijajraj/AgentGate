@@ -18,11 +18,15 @@ use crate::api::{
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/mcp/{agent_id}", post(mcp_proxy))
+        .route("/mcp/{agent_id}", post(mcp_proxy).delete(mcp_delete_session))
         .route("/v1/upstreams", post(create_upstream).get(list_upstreams))
         .route("/v1/upstreams/{upstream_id}/refresh", post(refresh_upstream))
         .route("/v1/upstreams/{upstream_id}/tools/{tool_name}/approve", post(approve_tool))
         .route("/v1/upstreams/{upstream_id}", delete(delete_upstream))
+}
+
+async fn mcp_delete_session() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 async fn mcp_proxy(
@@ -55,7 +59,17 @@ async fn mcp_proxy(
 
     save_idempotency(&state, &auth.tenant_id, &headers, "POST", &path, &req_hash, StatusCode::OK, &res);
     let mut resp = (StatusCode::OK, Json(res)).into_response();
-    if let Some(sid) = mcp_session_id {
+    let is_init = rpc_payload.get("method").and_then(|v| v.as_str()) == Some("initialize");
+    let assigned_sid;
+    let out_sid = if let Some(sid) = mcp_session_id {
+        Some(sid)
+    } else if is_init {
+        assigned_sid = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+        Some(assigned_sid.as_str())
+    } else {
+        None
+    };
+    if let Some(sid) = out_sid {
         if let Ok(hv) = HeaderValue::from_str(sid) {
             resp.headers_mut().insert(HeaderName::from_static("mcp-session-id"), hv);
         }
@@ -78,7 +92,7 @@ async fn create_upstream(
     let rec = state
         .gateway
         .register_upstream(&auth.tenant_id, &body.name, &body.url, body.auth_header.as_deref());
-    let val = serde_json::to_value(rec).unwrap();
+    let val = json!(rec);
     save_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/upstreams", &req_hash, StatusCode::OK, &val);
     Ok((StatusCode::OK, Json(val)))
 }

@@ -50,13 +50,20 @@ fn cmd_login(args: &[String]) {
             std::process::exit(1);
         });
     let mode = flag_val(args, "--mode").unwrap_or("dev_default").to_string();
+    if !matches!(mode.as_str(), "dev_default" | "strict" | "locked") {
+        eprintln!("Invalid --mode '{mode}'. Expected one of: dev_default, strict, locked");
+        std::process::exit(2);
+    }
     let cfg = CliConfig {
         server_url,
         api_key,
         agent_id: flag_val(args, "--agent-id").unwrap_or("coding-agent").to_string(),
         failure_mode: mode,
     };
-    let path = save_config(&cfg).expect("save config");
+    let path = save_config(&cfg).unwrap_or_else(|e| {
+        eprintln!("Failed to save config: {e}");
+        std::process::exit(1);
+    });
     println!("Saved AgentGate CLI credentials to {}", path.display());
 }
 
@@ -132,10 +139,17 @@ async fn cmd_hook(args: &[String]) {
 
     let (redacted_str, _) = redact_pii(&tool_input.to_string(), None);
     let redacted_args: Value = serde_json::from_str(&redacted_str).unwrap_or_else(|_| json!({}));
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
         .build()
-        .unwrap();
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let fb = apply_failure_mode(mode, tool_name, &e.to_string());
+            println!("{}", format_host_output(host, &event_name, fb.decision, &fb.reason));
+            return;
+        }
+    };
     let req_body = json!({
         "agent_id": cfg.agent_id,
         "tool_name": tool_name,
@@ -183,13 +197,16 @@ async fn cmd_doctor() {
     let cfg = load_config();
     let policy_exists = dir.join("policy.json").exists();
     let health_ok = if let Some(ref c) = cfg {
-        let client = reqwest::Client::builder().timeout(Duration::from_millis(1500)).build().unwrap();
-        client
-            .get(format!("{}/healthz", c.server_url.trim_end_matches('/')))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
+        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(1500)).build() {
+            client
+                .get(format!("{}/healthz", c.server_url.trim_end_matches('/')))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -204,7 +221,7 @@ async fn cmd_doctor() {
         "telemetry": "disabled",
         "data_sent_to_cloud": "hashed and PII-redacted arguments only (no raw secrets)",
     });
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
 }
 
 async fn cmd_policy_pull() {
@@ -212,14 +229,35 @@ async fn cmd_policy_pull() {
         eprintln!("Not logged in. Run `agentgate-cli login --key <key>` first.");
         std::process::exit(1);
     };
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to initialize HTTP client: {e}");
+            std::process::exit(1);
+        });
     let resp = client
         .get(format!("{}/v1/policies/default", cfg.server_url.trim_end_matches('/')))
         .header("Authorization", format!("Bearer {}", cfg.api_key))
         .send()
         .await
-        .expect("fetch policy");
-    let val: Value = resp.json().await.expect("parse policy");
-    let path = save_policy_cache(&val).expect("save policy cache");
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to fetch policy: {e}");
+            std::process::exit(1);
+        });
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        eprintln!("Policy fetch failed (HTTP {status}): {body}");
+        std::process::exit(1);
+    }
+    let val: Value = resp.json().await.unwrap_or_else(|e| {
+        eprintln!("Failed to parse policy response: {e}");
+        std::process::exit(1);
+    });
+    let path = save_policy_cache(&val).unwrap_or_else(|e| {
+        eprintln!("Failed to save policy cache: {e}");
+        std::process::exit(1);
+    });
     println!("Cached policy at {}", path.display());
 }

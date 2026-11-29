@@ -178,17 +178,66 @@ async fn test_live_http_server_and_cli_binary_e2e() {
     assert_eq!(out_scan["verdict"], "redact");
     assert!(out_scan["redacted_text"].as_str().unwrap().contains("[IN_PAN]"));
 
-    let mcp_init: Value = http
+    let mcp_init_resp = http
         .post(format!("{base_url}/mcp/claude-code"))
         .bearer_auth("ag_test_admin")
         .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(mcp_init_resp.headers().get("mcp-session-id").is_some());
+    let mcp_init: Value = mcp_init_resp.json().await.unwrap();
+    assert_eq!(mcp_init["result"]["serverInfo"]["name"], "agentgate-mcp-proxy");
+
+    // MCP ping, notification, and DELETE session
+    let ping_res: Value = http
+        .post(format!("{base_url}/mcp/claude-code"))
+        .bearer_auth("ag_test_admin")
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(mcp_init["result"]["serverInfo"]["name"], "agentgate-mcp-proxy");
+    assert_eq!(ping_res["result"], json!({}));
+
+    let notif_resp = http
+        .post(format!("{base_url}/mcp/claude-code"))
+        .bearer_auth("ag_test_admin")
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif_resp.status().as_u16(), 202);
+
+    let del_resp = http
+        .delete(format!("{base_url}/mcp/claude-code"))
+        .bearer_auth("ag_test_admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status().as_u16(), 204);
+
+    // Agent-role key can pull default policy
+    let agent_key_res: Value = http
+        .post(format!("{base_url}/v1/keys"))
+        .bearer_auth("ag_test_admin")
+        .json(&json!({ "name": "coding-agent-key", "role": "agent" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_key = agent_key_res["api_key"].as_str().unwrap();
+    let agent_pol_resp = http
+        .get(format!("{base_url}/v1/policies/default"))
+        .bearer_auth(agent_key)
+        .send()
+        .await
+        .unwrap();
+    assert!(agent_pol_resp.status().is_success());
 
     // 2. Real agentgate-cli binary E2E (run blocking subprocesses on spawn_blocking)
     let cli_home = dir.path().join("cli_home").to_string_lossy().to_string();
@@ -238,6 +287,19 @@ async fn test_live_http_server_and_cli_binary_e2e() {
         let post_json: Value = serde_json::from_str(&post_out).unwrap();
         assert_eq!(post_json["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         assert_eq!(post_json["hookSpecificOutput"]["permissionDecision"], "deny");
+    })
+    .await
+    .unwrap();
+
+    // 3. Test agentgate --healthcheck against the live server
+    let port_str = addr.port().to_string();
+    tokio::task::spawn_blocking(move || {
+        let hc = Command::new(env!("CARGO_BIN_EXE_agentgate"))
+            .arg("--healthcheck")
+            .env("AGENTGATE_PORT", &port_str)
+            .status()
+            .expect("run agentgate --healthcheck");
+        assert!(hc.success());
     })
     .await
     .unwrap();

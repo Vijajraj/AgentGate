@@ -1,0 +1,11 @@
+{
+  "name": "agentgate",
+  "version": "0.2.0",
+  "description": "Content guardrails, MCP action gate, and PreToolUse/PostToolUse hooks for Claude Code.",
+  "author": {
+    "name": "AgentGate",
+    "url": "https://github.com/Vijajraj/AgentGate"
+  },
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Vijajraj/AgentGate"
+}

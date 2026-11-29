@@ -1,0 +1,15 @@
+{
+  "name": "agentgate-marketplace",
+  "owner": {
+    "name": "AgentGate",
+    "url": "https://github.com/Vijajraj/AgentGate"
+  },
+  "plugins": [
+    {
+      "name": "agentgate",
+      "description": "Content guardrails, MCP action gate, and PreToolUse/PostToolUse hooks for Claude Code.",
+      "version": "0.2.0",
+      "source": "./integrations/claude-code"
+    }
+  ]
+}
