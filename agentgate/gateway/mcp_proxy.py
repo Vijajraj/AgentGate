@@ -155,6 +155,42 @@ class McpGateway:
                     reasons.extend([f"arg:{arg_name}:{i}" for i in inj])
         return reasons
 
+    def _finish_evaluation(
+        self,
+        t0: float,
+        call_id: str,
+        tenant_id: str,
+        agent_id: str,
+        session_id: str | None,
+        tool_name: str,
+        args_hash: str,
+        args_redacted: dict[str, Any],
+        verdict: str,
+        risk: str,
+        reasons: list[str],
+        approval_id: str | None = None,
+        emit_denied_hook: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        self.db.record_tool_call(
+            call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, verdict, risk, reasons, approval_id, latency_ms
+        )
+        if emit_denied_hook:
+            self.approvals.emit_webhook(tenant_id, "tool.denied", {"agent_id": agent_id, "tool_name": tool_name, "reasons": reasons})
+        out: dict[str, Any] = {
+            "call_id": call_id,
+            "verdict": verdict,
+            "risk": risk,
+            "reasons": reasons,
+            "latency_ms": latency_ms,
+        }
+        if approval_id is not None:
+            out["approval_id"] = approval_id
+        if extra:
+            out.update(extra)
+        return out
+
     def evaluate_tool_call(
         self,
         tenant_id: str,
@@ -169,6 +205,7 @@ class McpGateway:
         call_id = f"tc_{uuid.uuid4().hex[:12]}"
         args_hash = hash_secret(json.dumps(arguments, sort_keys=True, default=str))
         args_redacted = _redact_args(arguments, policy.content.output.pii.entities)
+        common = (t0, call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted)
 
         agent_policy = policy.agents.get(agent_id, AgentPolicy())
         ok_rate, rate_reason = self.rate_limiter.check_and_record(
@@ -179,70 +216,33 @@ class McpGateway:
             session_id=session_id,
         )
         if not ok_rate and rate_reason:
-            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-            self.db.record_tool_call(
-                call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, "block", "high", [rate_reason], None, latency_ms
-            )
-            return {"call_id": call_id, "verdict": "block", "risk": "high", "reasons": [rate_reason], "latency_ms": latency_ms}
+            return self._finish_evaluation(*common, "block", "high", [rate_reason])
 
-        # Check tool registry for quarantine status
         registered = {t["tool_name"]: t for t in self.db.list_tools_for_tenant(tenant_id)}
         if tool_name in registered and registered[tool_name]["status"] == "quarantined":
-            reasons = ["tool:quarantined_description_changed"]
-            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-            self.db.record_tool_call(
-                call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, "block", "high", reasons, None, latency_ms
-            )
-            self.approvals.emit_webhook(tenant_id, "tool.denied", {"agent_id": agent_id, "tool_name": tool_name, "reasons": reasons})
-            return {"call_id": call_id, "verdict": "block", "risk": "high", "reasons": reasons, "latency_ms": latency_ms}
+            return self._finish_evaluation(*common, "block", "high", ["tool:quarantined_description_changed"], emit_denied_hook=True)
 
         tool_policy = agent_policy.tools.get(tool_name)
         if tool_policy is None:
             if agent_policy.default == "deny":
-                reasons = [f"policy:tool_not_allowed({tool_name})"]
-                latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                self.db.record_tool_call(
-                    call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, "block", "high", reasons, None, latency_ms
-                )
-                self.approvals.emit_webhook(tenant_id, "tool.denied", {"agent_id": agent_id, "tool_name": tool_name, "reasons": reasons})
-                return {"call_id": call_id, "verdict": "block", "risk": "high", "reasons": reasons, "latency_ms": latency_ms}
+                return self._finish_evaluation(*common, "block", "high", [f"policy:tool_not_allowed({tool_name})"], emit_denied_hook=True)
             tool_policy = ToolPolicy(allow=True, risk="low")
 
         if not tool_policy.allow:
-            reasons = [f"policy:tool_explicitly_denied({tool_name})"]
-            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-            self.db.record_tool_call(
-                call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, "block", "high", reasons, None, latency_ms
-            )
-            self.approvals.emit_webhook(tenant_id, "tool.denied", {"agent_id": agent_id, "tool_name": tool_name, "reasons": reasons})
-            return {"call_id": call_id, "verdict": "block", "risk": "high", "reasons": reasons, "latency_ms": latency_ms}
+            return self._finish_evaluation(*common, "block", "high", [f"policy:tool_explicitly_denied({tool_name})"], emit_denied_hook=True)
 
         arg_reasons = self._validate_args(arguments, tool_policy, policy)
         if arg_reasons:
-            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-            self.db.record_tool_call(
-                call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, "block", "high", arg_reasons, None, latency_ms
-            )
-            self.approvals.emit_webhook(tenant_id, "tool.denied", {"agent_id": agent_id, "tool_name": tool_name, "reasons": arg_reasons})
-            return {"call_id": call_id, "verdict": "block", "risk": "high", "reasons": arg_reasons, "latency_ms": latency_ms}
+            return self._finish_evaluation(*common, "block", "high", arg_reasons, emit_denied_hook=True)
 
         risk = tool_policy.risk
         if risk == "high":
             if approval_id:
                 existing = [a for a in self.db.list_approvals(tenant_id) if a["id"] == approval_id]
                 if existing and existing[0]["status"] == "approved" and existing[0]["tool_name"] == tool_name:
-                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                    self.db.record_tool_call(
-                        call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, "allow", risk, ["approval:approved"], approval_id, latency_ms
-                    )
-                    return {"call_id": call_id, "verdict": "allow", "risk": risk, "reasons": ["approval:approved"], "approval_id": approval_id, "latency_ms": latency_ms}
+                    return self._finish_evaluation(*common, "allow", risk, ["approval:approved"], approval_id=approval_id)
                 if existing and existing[0]["status"] in ("denied", "expired"):
-                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-                    reasons = [f"approval:{existing[0]['status']}"]
-                    self.db.record_tool_call(
-                        call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, "block", risk, reasons, approval_id, latency_ms
-                    )
-                    return {"call_id": call_id, "verdict": "block", "risk": risk, "reasons": reasons, "approval_id": approval_id, "latency_ms": latency_ms}
+                    return self._finish_evaluation(*common, "block", risk, [f"approval:{existing[0]['status']}"], approval_id=approval_id)
 
             timeout_s = tool_policy.approval.timeout_s if tool_policy.approval else 900
             apr = self.approvals.request_approval(
@@ -254,28 +254,18 @@ class McpGateway:
                 risk_reason=f"high_risk_tool:{tool_name}",
                 timeout_s=timeout_s,
             )
-            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-            self.db.record_tool_call(
-                call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, "approval_required", risk, ["risk:high_requires_approval"], apr["id"], latency_ms
+            return self._finish_evaluation(
+                *common,
+                "approval_required",
+                risk,
+                ["risk:high_requires_approval"],
+                approval_id=apr["id"],
+                extra={"approval_url": apr["approval_url"], "approval_token": apr["approval_token"]},
             )
-            return {
-                "call_id": call_id,
-                "verdict": "approval_required",
-                "risk": risk,
-                "reasons": ["risk:high_requires_approval"],
-                "approval_id": apr["id"],
-                "approval_url": apr["approval_url"],
-                "approval_token": apr["approval_token"],
-                "latency_ms": latency_ms,
-            }
 
         verdict = "flag" if risk == "medium" else "allow"
         reasons = ["risk:medium_flagged"] if risk == "medium" else []
-        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-        self.db.record_tool_call(
-            call_id, tenant_id, agent_id, session_id, tool_name, args_hash, args_redacted, verdict, risk, reasons, None, latency_ms
-        )
-        return {"call_id": call_id, "verdict": verdict, "risk": risk, "reasons": reasons, "latency_ms": latency_ms}
+        return self._finish_evaluation(*common, verdict, risk, reasons)
 
     async def handle_mcp_request(
         self,

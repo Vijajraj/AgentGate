@@ -27,17 +27,25 @@ def _derive_keys(master_key: str, nonce: bytes) -> tuple[bytes, bytes]:
     return enc_key, mac_key
 
 
+def _xor_keystream(enc_key: bytes, data: bytes) -> bytes:
+    """XOR data with a SHA-256 counter-mode keystream."""
+    chunks: list[bytes] = []
+    remaining = len(data)
+    counter = 0
+    while remaining > 0:
+        block = hashlib.sha256(enc_key + counter.to_bytes(4, "big")).digest()
+        chunks.append(block[:remaining])
+        remaining -= len(block)
+        counter += 1
+    keystream = b"".join(chunks)
+    return bytes(a ^ b for a, b in zip(data, keystream))
+
+
 def encrypt_secret(plaintext: str, master_key: str) -> bytes:
     """Encrypt and authenticate a secret string using a 16-byte nonce + HMAC-SHA256."""
     nonce = secrets.token_bytes(16)
     enc_key, mac_key = _derive_keys(master_key, nonce)
-    data = plaintext.encode("utf-8")
-    keystream = b""
-    counter = 0
-    while len(keystream) < len(data):
-        keystream += hashlib.sha256(enc_key + counter.to_bytes(4, "big")).digest()
-        counter += 1
-    ciphertext = bytes(a ^ b for a, b in zip(data, keystream[: len(data)]))
+    ciphertext = _xor_keystream(enc_key, plaintext.encode("utf-8"))
     tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
     return nonce + tag + ciphertext
 
@@ -46,20 +54,12 @@ def decrypt_secret(blob: bytes, master_key: str) -> str:
     """Verify MAC and decrypt a secret blob."""
     if len(blob) < 48:
         raise ValueError("Invalid encrypted secret blob")
-    nonce = blob[:16]
-    tag = blob[16:48]
-    ciphertext = blob[48:]
+    nonce, tag, ciphertext = blob[:16], blob[16:48], blob[48:]
     enc_key, mac_key = _derive_keys(master_key, nonce)
     expected_tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected_tag):
         raise ValueError("Secret authentication failed")
-    keystream = b""
-    counter = 0
-    while len(keystream) < len(ciphertext):
-        keystream += hashlib.sha256(enc_key + counter.to_bytes(4, "big")).digest()
-        counter += 1
-    plaintext = bytes(a ^ b for a, b in zip(ciphertext, keystream[: len(ciphertext)]))
-    return plaintext.decode("utf-8")
+    return _xor_keystream(enc_key, ciphertext).decode("utf-8")
 
 
 def sign_approval_token(approval_id: str, secret: str, ttl_s: int = 900) -> str:
