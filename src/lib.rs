@@ -1,5 +1,6 @@
 pub mod api;
 pub mod approvals;
+pub mod cli;
 pub mod config;
 pub mod detectors;
 pub mod domain;

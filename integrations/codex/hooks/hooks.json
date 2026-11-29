@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "command": "agentgate-cli hook --host codex --event PreToolUse"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "command": "agentgate-cli hook --host codex --event PostToolUse"
+      }
+    ]
+  }
+}

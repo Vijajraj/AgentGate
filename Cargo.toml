@@ -5,6 +5,14 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Headless security layer for AI chatbots and agents (Guardrails + MCP Gateway)"
 
+[[bin]]
+name = "agentgate"
+path = "src/main.rs"
+
+[[bin]]
+name = "agentgate-cli"
+path = "src/bin/agentgate-cli.rs"
+
 [dependencies]
 aes-gcm = "0.10"
 async-trait = "0.1"

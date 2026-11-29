@@ -1,0 +1,26 @@
+{
+  "name": "agentgate-vscode",
+  "displayName": "AgentGate Security",
+  "description": "Status bar, policy viewer, and pending approvals for AgentGate.",
+  "version": "0.2.0",
+  "publisher": "agentgate",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "agentgate.checkHealth", "title": "AgentGate: Check Gateway Health" },
+      { "command": "agentgate.viewApprovals", "title": "AgentGate: View Pending Approvals" }
+    ],
+    "configuration": {
+      "title": "AgentGate",
+      "properties": {
+        "agentgate.serverUrl": { "type": "string", "default": "http://127.0.0.1:8000" },
+        "agentgate.apiKey": { "type": "string", "default": "" }
+      }
+    }
+  }
+}
