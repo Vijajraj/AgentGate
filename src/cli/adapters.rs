@@ -32,17 +32,12 @@ pub fn format_host_output(
     reason: &str,
 ) -> Value {
     match host {
-        HostKind::ClaudeCode => json!({
+        HostKind::ClaudeCode | HostKind::Codex => json!({
             "hookSpecificOutput": {
                 "hookEventName": event_name,
                 "permissionDecision": decision.as_str(),
                 "permissionDecisionReason": reason,
             }
-        }),
-        HostKind::Codex => json!({
-            "decision": decision.as_str(),
-            "reason": reason,
-            "event": event_name,
         }),
     }
 }

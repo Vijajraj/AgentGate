@@ -236,7 +236,8 @@ async fn test_live_http_server_and_cli_binary_e2e() {
         );
         assert_eq!(c_post, 0);
         let post_json: Value = serde_json::from_str(&post_out).unwrap();
-        assert_eq!(post_json["decision"], "deny");
+        assert_eq!(post_json["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        assert_eq!(post_json["hookSpecificOutput"]["permissionDecision"], "deny");
     })
     .await
     .unwrap();

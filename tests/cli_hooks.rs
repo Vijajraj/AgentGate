@@ -62,8 +62,9 @@ fn test_post_tool_indirect_injection_and_host_adapters() {
     assert_eq!(cc["hookSpecificOutput"]["permissionDecision"], "deny");
 
     let cx = format_host_output(HostKind::Codex, "PreToolUse", HookDecision::Ask, "approve");
-    assert_eq!(cx["decision"], "ask");
-    assert_eq!(cx["reason"], "approve");
+    assert_eq!(cx["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(cx["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert_eq!(cx["hookSpecificOutput"]["permissionDecisionReason"], "approve");
 }
 
 #[test]

@@ -2,12 +2,8 @@
   "name": "agentgate",
   "version": "0.2.0",
   "description": "AgentGate MCP gateway and tool hooks for Codex.",
-  "mcpServers": {
-    "agentgate": {
-      "url": "http://127.0.0.1:8000/mcp/codex",
-      "headers": {
-        "Authorization": "Bearer ${AGENTGATE_API_KEY}"
-      }
-    }
-  }
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Vijajraj/AgentGate",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./mcp.json"
 }
