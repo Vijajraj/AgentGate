@@ -44,6 +44,8 @@ pub fn generate_api_key(prefix: &str) -> (String, String, String) {
     (raw, key_prefix, key_hash)
 }
 
+const MAGIC_V2: &[u8; 4] = b"AG2\x01";
+
 fn derive_aes_key(master_key: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"agentgate:aes256gcm:v1:");
@@ -61,13 +63,18 @@ pub fn encrypt_secret(plaintext: &str, master_key: &str) -> Vec<u8> {
         .encrypt(nonce, plaintext.as_bytes())
         .expect("AES-256-GCM encryption");
 
-    let mut blob = Vec::with_capacity(12 + ciphertext.len());
+    let mut blob = Vec::with_capacity(MAGIC_V2.len() + 12 + ciphertext.len());
+    blob.extend_from_slice(MAGIC_V2);
     blob.extend_from_slice(&nonce_bytes);
     blob.extend_from_slice(&ciphertext);
     blob
 }
 
-pub fn decrypt_secret(blob: &[u8], master_key: &str) -> Result<String, &'static str> {
+pub fn is_v2_secret_blob(blob: &[u8]) -> bool {
+    blob.starts_with(MAGIC_V2)
+}
+
+fn decrypt_aes_gcm(blob: &[u8], master_key: &str) -> Result<String, &'static str> {
     if blob.len() < 12 + 16 {
         return Err("Invalid encrypted secret blob");
     }
@@ -79,6 +86,60 @@ pub fn decrypt_secret(blob: &[u8], master_key: &str) -> Result<String, &'static 
         .decrypt(nonce, ciphertext)
         .map_err(|_| "Secret authentication failed")?;
     String::from_utf8(plain).map_err(|_| "Invalid UTF-8 in decrypted secret")
+}
+
+fn decrypt_legacy_v1(blob: &[u8], master_key: &str) -> Result<String, &'static str> {
+    if blob.len() < 48 {
+        return Err("Invalid legacy secret blob");
+    }
+    let (nonce, rest) = blob.split_at(16);
+    let (tag, ciphertext) = rest.split_at(32);
+
+    let mut enc_h = Sha256::new();
+    enc_h.update(master_key.as_bytes());
+    enc_h.update(b":enc:");
+    enc_h.update(nonce);
+    let enc_key: [u8; 32] = enc_h.finalize().into();
+
+    let mut mac_h = Sha256::new();
+    mac_h.update(master_key.as_bytes());
+    mac_h.update(b":mac:");
+    mac_h.update(nonce);
+    let mac_key: [u8; 32] = mac_h.finalize().into();
+
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key).map_err(|_| "Invalid key")?;
+    mac.update(nonce);
+    mac.update(ciphertext);
+    if mac.verify_slice(tag).is_err() {
+        return Err("Secret authentication failed");
+    }
+
+    let mut plain = Vec::with_capacity(ciphertext.len());
+    let mut counter: u32 = 0;
+    let mut offset = 0;
+    while offset < ciphertext.len() {
+        let mut h = Sha256::new();
+        h.update(enc_key);
+        h.update(counter.to_be_bytes());
+        let block = h.finalize();
+        let take = (ciphertext.len() - offset).min(block.len());
+        for i in 0..take {
+            plain.push(ciphertext[offset + i] ^ block[i]);
+        }
+        offset += take;
+        counter += 1;
+    }
+    String::from_utf8(plain).map_err(|_| "Invalid UTF-8 in decrypted secret")
+}
+
+pub fn decrypt_secret(blob: &[u8], master_key: &str) -> Result<String, &'static str> {
+    if let Some(rest) = blob.strip_prefix(MAGIC_V2) {
+        return decrypt_aes_gcm(rest, master_key);
+    }
+    if let Ok(s) = decrypt_aes_gcm(blob, master_key) {
+        return Ok(s);
+    }
+    decrypt_legacy_v1(blob, master_key)
 }
 
 #[derive(Debug, Serialize, Deserialize)]

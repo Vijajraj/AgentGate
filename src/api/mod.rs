@@ -30,6 +30,7 @@ pub fn create_app(
 ) -> Router {
     let db = Arc::new(Database::open(&settings.db_path).expect("open sqlite db"));
     db.ensure_default_tenant_and_key(&settings.bootstrap_admin_key, "default");
+    db.migrate_legacy_credentials(&settings.master_key);
 
     let wh_sender = webhook_sender.unwrap_or_else(|| Arc::new(ReqwestWebhookSender::default()));
     let rpc = rpc_client.unwrap_or_else(|| Arc::new(ReqwestRpcClient::default()));

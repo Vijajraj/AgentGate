@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-use crate::security::{hash_secret, now_unix_secs};
+use crate::security::{decrypt_secret, encrypt_secret, hash_secret, is_v2_secret_blob, now_unix_secs};
 use crate::storage::schema::SQLITE_SCHEMA_SQL;
 
 fn new_id(prefix: &str) -> String {
@@ -148,10 +148,26 @@ pub struct Database {
     pub conn: Mutex<Connection>,
 }
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"), [])?;
+    }
+    Ok(())
+}
+
 impl Database {
     pub fn open(db_path: &str) -> Result<Self, rusqlite::Error> {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(SQLITE_SCHEMA_SQL)?;
+        ensure_column(&conn, "api_keys", "role", "TEXT NOT NULL DEFAULT 'admin'")?;
+        ensure_column(&conn, "approvals", "args_hash", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "approvals", "consumed", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "idempotency_keys", "request_hash", "TEXT NOT NULL DEFAULT ''")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -348,6 +364,38 @@ impl Database {
         )
         .map(|n| n > 0)
         .unwrap_or(false)
+    }
+
+    pub fn migrate_legacy_credentials(&self, master_key: &str) -> usize {
+        let conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, auth_encrypted FROM upstreams WHERE auth_encrypted IS NOT NULL")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        };
+        let mut migrated = 0usize;
+        for (id, blob) in rows {
+            if is_v2_secret_blob(&blob) {
+                continue;
+            }
+            if let Ok(plain) = decrypt_secret(&blob, master_key) {
+                let upgraded = encrypt_secret(&plain, master_key);
+                if conn
+                    .execute(
+                        "UPDATE upstreams SET auth_encrypted = ?1 WHERE id = ?2",
+                        params![upgraded, id],
+                    )
+                    .is_ok()
+                {
+                    migrated += 1;
+                }
+            }
+        }
+        migrated
     }
 
     #[allow(clippy::too_many_arguments)]
