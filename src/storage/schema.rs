@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     tool_call_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
+    args_hash TEXT NOT NULL DEFAULT '',
     args_redacted TEXT NOT NULL,
     risk_reason TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -78,7 +79,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_at REAL,
     decided_by TEXT,
     note TEXT,
-    token_hash TEXT NOT NULL
+    token_hash TEXT NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS scans (
     id TEXT PRIMARY KEY,

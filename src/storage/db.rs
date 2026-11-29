@@ -51,6 +51,7 @@ pub struct ApprovalRecord {
     pub tool_call_id: String,
     pub agent_id: String,
     pub tool_name: String,
+    pub args_hash: String,
     pub args_redacted: Value,
     pub risk_reason: String,
     pub status: String,
@@ -59,6 +60,7 @@ pub struct ApprovalRecord {
     pub decided_at: Option<f64>,
     pub decided_by: Option<String>,
     pub note: Option<String>,
+    pub consumed: bool,
     #[serde(skip_serializing)]
     pub already_decided: bool,
 }
@@ -466,12 +468,14 @@ impl Database {
         .unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_approval(
         &self,
         tenant_id: &str,
         tool_call_id: &str,
         agent_id: &str,
         tool_name: &str,
+        args_hash: &str,
         args_redacted: &Value,
         risk_reason: &str,
         token_hash: &str,
@@ -482,14 +486,15 @@ impl Database {
         let expires_at = now + timeout_s as f64;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO approvals (id, tenant_id, tool_call_id, agent_id, tool_name, args_redacted, risk_reason, status, requested_at, expires_at, token_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10)",
+            "INSERT INTO approvals (id, tenant_id, tool_call_id, agent_id, tool_name, args_hash, args_redacted, risk_reason, status, requested_at, expires_at, token_hash, consumed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?11, 0)",
             params![
                 aid,
                 tenant_id,
                 tool_call_id,
                 agent_id,
                 tool_name,
+                args_hash,
                 serde_json::to_string(args_redacted).unwrap(),
                 risk_reason,
                 now,
@@ -504,6 +509,7 @@ impl Database {
             tool_call_id: tool_call_id.to_string(),
             agent_id: agent_id.to_string(),
             tool_name: tool_name.to_string(),
+            args_hash: args_hash.to_string(),
             args_redacted: args_redacted.clone(),
             risk_reason: risk_reason.to_string(),
             status: "pending".to_string(),
@@ -512,6 +518,7 @@ impl Database {
             decided_at: None,
             decided_by: None,
             note: None,
+            consumed: false,
             already_decided: false,
         }
     }
@@ -524,29 +531,31 @@ impl Database {
             params![now],
         );
         let sql = if status.is_some() {
-            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note
+            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_hash, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note, consumed
              FROM approvals WHERE tenant_id = ?1 AND status = ?2 ORDER BY requested_at DESC"
         } else {
-            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note
+            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_hash, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note, consumed
              FROM approvals WHERE tenant_id = ?1 ORDER BY requested_at DESC"
         };
         let mut stmt = conn.prepare(sql).unwrap();
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ApprovalRecord> {
-            let args_str: String = r.get(5)?;
+            let args_str: String = r.get(6)?;
             Ok(ApprovalRecord {
                 id: r.get(0)?,
                 tenant_id: r.get(1)?,
                 tool_call_id: r.get(2)?,
                 agent_id: r.get(3)?,
                 tool_name: r.get(4)?,
+                args_hash: r.get(5)?,
                 args_redacted: serde_json::from_str(&args_str).unwrap_or(Value::Null),
-                risk_reason: r.get(6)?,
-                status: r.get(7)?,
-                requested_at: r.get(8)?,
-                expires_at: r.get(9)?,
-                decided_at: r.get(10)?,
-                decided_by: r.get(11)?,
-                note: r.get(12)?,
+                risk_reason: r.get(7)?,
+                status: r.get(8)?,
+                requested_at: r.get(9)?,
+                expires_at: r.get(10)?,
+                decided_at: r.get(11)?,
+                decided_by: r.get(12)?,
+                note: r.get(13)?,
+                consumed: r.get::<_, i64>(14)? != 0,
                 already_decided: false,
             })
         };
@@ -579,28 +588,30 @@ impl Database {
             params![approval_id, now],
         );
         let row_sql = if tenant_id.is_some() {
-            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note FROM approvals WHERE id = ?1 AND tenant_id = ?2"
+            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_hash, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note, consumed FROM approvals WHERE id = ?1 AND tenant_id = ?2"
         } else {
-            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note FROM approvals WHERE id = ?1"
+            "SELECT id, tenant_id, tool_call_id, agent_id, tool_name, args_hash, args_redacted, risk_reason, status, requested_at, expires_at, decided_at, decided_by, note, consumed FROM approvals WHERE id = ?1"
         };
         let fetch = |c: &Connection| -> Option<ApprovalRecord> {
             let mut stmt = c.prepare(row_sql).ok()?;
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ApprovalRecord> {
-                let args_str: String = r.get(5)?;
+                let args_str: String = r.get(6)?;
                 Ok(ApprovalRecord {
                     id: r.get(0)?,
                     tenant_id: r.get(1)?,
                     tool_call_id: r.get(2)?,
                     agent_id: r.get(3)?,
                     tool_name: r.get(4)?,
+                    args_hash: r.get(5)?,
                     args_redacted: serde_json::from_str(&args_str).unwrap_or(Value::Null),
-                    risk_reason: r.get(6)?,
-                    status: r.get(7)?,
-                    requested_at: r.get(8)?,
-                    expires_at: r.get(9)?,
-                    decided_at: r.get(10)?,
-                    decided_by: r.get(11)?,
-                    note: r.get(12)?,
+                    risk_reason: r.get(7)?,
+                    status: r.get(8)?,
+                    requested_at: r.get(9)?,
+                    expires_at: r.get(10)?,
+                    decided_at: r.get(11)?,
+                    decided_by: r.get(12)?,
+                    note: r.get(13)?,
+                    consumed: r.get::<_, i64>(14)? != 0,
                     already_decided: false,
                 })
             };
@@ -622,6 +633,59 @@ impl Database {
         )
         .unwrap();
         fetch(&conn)
+    }
+
+    pub fn consume_approval(
+        &self,
+        tenant_id: &str,
+        approval_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+        args_hash: &str,
+    ) -> Result<(), &'static str> {
+        let now = now_unix_secs();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE approvals SET status = 'expired' WHERE id = ?1 AND status = 'pending' AND expires_at < ?2",
+            params![approval_id, now],
+        );
+        let row: Option<(String, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT agent_id, tool_name, args_hash, status, consumed FROM approvals WHERE id = ?1 AND tenant_id = ?2",
+                params![approval_id, tenant_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let Some((apr_agent, apr_tool, apr_args, status, consumed)) = row else {
+            return Err("approval:not_found");
+        };
+        if status == "denied" {
+            return Err("approval:denied");
+        }
+        if status == "expired" {
+            return Err("approval:expired");
+        }
+        if status != "approved" {
+            return Err("approval:pending");
+        }
+        if consumed != 0 {
+            return Err("approval:already_consumed");
+        }
+        if apr_agent != agent_id || apr_tool != tool_name || apr_args != args_hash {
+            return Err("approval:binding_mismatch");
+        }
+        let updated = conn
+            .execute(
+                "UPDATE approvals SET consumed = 1 WHERE id = ?1 AND tenant_id = ?2 AND consumed = 0",
+                params![approval_id, tenant_id],
+            )
+            .unwrap_or(0);
+        if updated == 0 {
+            return Err("approval:already_consumed");
+        }
+        Ok(())
     }
 
     pub fn query_audit_paginated(

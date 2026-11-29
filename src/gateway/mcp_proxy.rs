@@ -418,29 +418,25 @@ impl McpGateway {
         let risk = tool_policy.risk;
         if risk == RiskLevel::High {
             if let Some(aid) = approval_id {
-                let existing = self
+                return match self
                     .db
-                    .list_approvals(tenant_id, None)
-                    .into_iter()
-                    .find(|a| a.id == aid);
-                if let Some(apr) = existing {
-                    if apr.status == "approved" && apr.tool_name == tool_name {
-                        return self
-                            .finish_evaluation(
-                                t0, &call_id, tenant_id, agent_id, session_id, tool_name, &args_hash, &args_redacted,
-                                "allow", risk.as_str(), vec!["approval:approved".into()], Some(aid), false, None,
-                            )
-                            .await;
+                    .consume_approval(tenant_id, aid, agent_id, tool_name, &args_hash)
+                {
+                    Ok(()) => {
+                        self.finish_evaluation(
+                            t0, &call_id, tenant_id, agent_id, session_id, tool_name, &args_hash, &args_redacted,
+                            "allow", risk.as_str(), vec!["approval:approved".into()], Some(aid), false, None,
+                        )
+                        .await
                     }
-                    if apr.status == "denied" || apr.status == "expired" {
-                        return self
-                            .finish_evaluation(
-                                t0, &call_id, tenant_id, agent_id, session_id, tool_name, &args_hash, &args_redacted,
-                                "block", risk.as_str(), vec![format!("approval:{}", apr.status)], Some(aid), false, None,
-                            )
-                            .await;
+                    Err(reason) => {
+                        self.finish_evaluation(
+                            t0, &call_id, tenant_id, agent_id, session_id, tool_name, &args_hash, &args_redacted,
+                            "block", risk.as_str(), vec![reason.into()], Some(aid), false, None,
+                        )
+                        .await
                     }
-                }
+                };
             }
             let timeout_s = tool_policy.approval.as_ref().map(|a| a.timeout_s).unwrap_or(900);
             let apr = self
@@ -450,6 +446,7 @@ impl McpGateway {
                     &call_id,
                     agent_id,
                     tool_name,
+                    &args_hash,
                     &args_redacted,
                     &format!("high_risk_tool:{tool_name}"),
                     timeout_s,

@@ -66,8 +66,19 @@ async fn test_full_mcp_gateway_approval_and_rug_pull() {
     assert_eq!(req_json(&app, Method::POST, apr_url, None, &[], Some(json!({ "decision": "approve" }))).await.0, StatusCode::OK);
     assert_eq!(req_json(&app, Method::POST, apr_url, None, &[], Some(json!({ "decision": "approve" }))).await.0, StatusCode::CONFLICT);
 
+    // Approved ID with DIFFERENT arguments must be blocked (binding mismatch)
+    let (_, _, mismatch_call) = req_json(&app, Method::POST, "/mcp/support-bot", Some("ag_test_admin"), &[("X-Approval-Id", apr_id)], Some(json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "issue_refund", "arguments": { "amount": 1999 } } }))).await;
+    assert_eq!(mismatch_call["result"]["isError"], true);
+    assert!(mismatch_call["result"]["content"][0]["text"].as_str().unwrap().contains("binding_mismatch"));
+
+    // Exact bound arguments succeed once
     let (_, _, ok_call) = req_json(&app, Method::POST, "/mcp/support-bot", Some("ag_test_admin"), &[("X-Approval-Id", apr_id)], Some(json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "issue_refund", "arguments": { "amount": 500 } } }))).await;
     assert!(ok_call["result"].get("isError").is_none());
+
+    // Replaying the same approval_id a second time must be blocked (single-use)
+    let (_, _, replay_call) = req_json(&app, Method::POST, "/mcp/support-bot", Some("ag_test_admin"), &[("X-Approval-Id", apr_id)], Some(json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "issue_refund", "arguments": { "amount": 500 } } }))).await;
+    assert_eq!(replay_call["result"]["isError"], true);
+    assert!(replay_call["result"]["content"][0]["text"].as_str().unwrap().contains("already_consumed"));
 
     demo.poisoned.store(true, Ordering::SeqCst);
     let (_, _, ref2) = req_json(&app, Method::POST, &format!("/v1/upstreams/{up_id}/refresh"), Some("ag_test_admin"), &[], None).await;
@@ -105,6 +116,15 @@ async fn test_mcp_protocol_conformance_stdio_oauth_and_bursts() {
     let mut h = Sha256::new();
     h.update(verifier.as_bytes());
     let challenge = URL_SAFE_NO_PAD.encode(h.finalize());
+
+    // OAuth 2.1 role escalation guard: operator cannot mint admin code
+    let (_, _, op_key_res) = req_json(&app, Method::POST, "/v1/keys", Some("ag_test_admin"), &[], Some(json!({ "name": "op", "role": "operator" }))).await;
+    let op_key = op_key_res["api_key"].as_str().unwrap();
+    let (esc_status, _, _) = req_json(&app, Method::POST, "/oauth/authorize", Some(op_key), &[], Some(json!({ "client_id": "c1", "code_challenge": challenge, "role": "admin" }))).await;
+    assert_eq!(esc_status, StatusCode::FORBIDDEN);
+    let (op_ok_status, _, _) = req_json(&app, Method::POST, "/oauth/authorize", Some(op_key), &[], Some(json!({ "client_id": "c1", "code_challenge": challenge, "role": "agent" }))).await;
+    assert_eq!(op_ok_status, StatusCode::OK);
+
     let (_, _, authz) = req_json(&app, Method::POST, "/oauth/authorize", Some("ag_test_admin"), &[], Some(json!({ "client_id": "c1", "code_challenge": challenge, "role": "agent" }))).await;
     let code = authz["code"].as_str().unwrap();
 

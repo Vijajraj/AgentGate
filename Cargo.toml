@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "Headless security layer for AI chatbots and agents (Guardrails + MCP Gateway)"
 
 [dependencies]
+aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["form"] }
 base64 = "0.22"

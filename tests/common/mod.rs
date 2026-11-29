@@ -118,6 +118,8 @@ pub fn make_test_app(
         default_approval_timeout_s: 900,
         bootstrap_admin_key: "ag_test_admin".into(),
         scan_rate_limit_per_min: scan_rpm,
+        listen_addr: "127.0.0.1:8000".into(),
+        env_mode: "dev".into(),
     };
     create_app(cfg, rpc, wh)
 }

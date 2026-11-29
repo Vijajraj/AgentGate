@@ -186,13 +186,24 @@ impl AdminService {
     pub fn oauth_authorize(
         &self,
         tenant_id: &str,
+        caller_role: &str,
         client_id: &str,
         code_challenge: &str,
         scope: &str,
         role: Role,
-    ) -> String {
-        self.oauth
-            .issue_authorization_code(tenant_id, client_id, code_challenge, scope, role.as_str())
+    ) -> Result<String, DomainError> {
+        if role == Role::Admin && caller_role != "admin" {
+            return Err(DomainError::Forbidden(
+                "Only admin callers can issue admin OAuth tokens".into(),
+            ));
+        }
+        Ok(self.oauth.issue_authorization_code(
+            tenant_id,
+            client_id,
+            code_challenge,
+            scope,
+            role.as_str(),
+        ))
     }
 
     pub fn oauth_token(

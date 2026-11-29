@@ -6,13 +6,16 @@ services:
     ports:
       - "8000:8000"
     environment:
+      - AGENTGATE_ENV=production
+      - AGENTGATE_LISTEN=0.0.0.0:8000
       - AGENTGATE_DB_PATH=/data/agentgate.db
-      - AGENTGATE_MASTER_KEY=${AGENTGATE_MASTER_KEY:-dev-master-key-change-in-prod}
-      - AGENTGATE_TOKEN_SECRET=${AGENTGATE_TOKEN_SECRET:-dev-token-secret-change-in-prod}
+      - AGENTGATE_MASTER_KEY=${AGENTGATE_MASTER_KEY:?AGENTGATE_MASTER_KEY must be set}
+      - AGENTGATE_TOKEN_SECRET=${AGENTGATE_TOKEN_SECRET:?AGENTGATE_TOKEN_SECRET must be set}
+      - AGENTGATE_BOOTSTRAP_KEY=${AGENTGATE_BOOTSTRAP_KEY:?AGENTGATE_BOOTSTRAP_KEY must be set}
     volumes:
       - agentgate_data:/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      test: ["CMD", "/usr/local/bin/agentgate", "--healthcheck"]
       interval: 15s
       timeout: 5s
       retries: 3

@@ -1,3 +1,7 @@
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Nonce,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
@@ -40,74 +44,40 @@ pub fn generate_api_key(prefix: &str) -> (String, String, String) {
     (raw, key_prefix, key_hash)
 }
 
-fn derive_keys(master_key: &str, nonce: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let mut enc_hasher = Sha256::new();
-    enc_hasher.update(master_key.as_bytes());
-    enc_hasher.update(b":enc:");
-    enc_hasher.update(nonce);
-    let enc_key: [u8; 32] = enc_hasher.finalize().into();
-
-    let mut mac_hasher = Sha256::new();
-    mac_hasher.update(master_key.as_bytes());
-    mac_hasher.update(b":mac:");
-    mac_hasher.update(nonce);
-    let mac_key: [u8; 32] = mac_hasher.finalize().into();
-
-    (enc_key, mac_key)
-}
-
-fn xor_keystream(enc_key: &[u8; 32], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut counter: u32 = 0;
-    let mut offset = 0;
-    while offset < data.len() {
-        let mut h = Sha256::new();
-        h.update(enc_key);
-        h.update(counter.to_be_bytes());
-        let block = h.finalize();
-        let take = (data.len() - offset).min(block.len());
-        for i in 0..take {
-            out.push(data[offset + i] ^ block[i]);
-        }
-        offset += take;
-        counter += 1;
-    }
-    out
+fn derive_aes_key(master_key: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"agentgate:aes256gcm:v1:");
+    h.update(master_key.as_bytes());
+    h.finalize().into()
 }
 
 pub fn encrypt_secret(plaintext: &str, master_key: &str) -> Vec<u8> {
-    let mut nonce = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut nonce);
-    let (enc_key, mac_key) = derive_keys(master_key, &nonce);
-    let ciphertext = xor_keystream(&enc_key, plaintext.as_bytes());
+    let key = derive_aes_key(master_key);
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("32-byte AES-256 key");
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .expect("AES-256-GCM encryption");
 
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key).expect("HMAC accepts any key size");
-    mac.update(&nonce);
-    mac.update(&ciphertext);
-    let tag = mac.finalize().into_bytes();
-
-    let mut blob = Vec::with_capacity(16 + 32 + ciphertext.len());
-    blob.extend_from_slice(&nonce);
-    blob.extend_from_slice(&tag);
+    let mut blob = Vec::with_capacity(12 + ciphertext.len());
+    blob.extend_from_slice(&nonce_bytes);
     blob.extend_from_slice(&ciphertext);
     blob
 }
 
 pub fn decrypt_secret(blob: &[u8], master_key: &str) -> Result<String, &'static str> {
-    if blob.len() < 48 {
+    if blob.len() < 12 + 16 {
         return Err("Invalid encrypted secret blob");
     }
-    let (nonce, rest) = blob.split_at(16);
-    let (tag, ciphertext) = rest.split_at(32);
-    let (enc_key, mac_key) = derive_keys(master_key, nonce);
-
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key).expect("HMAC accepts any key size");
-    mac.update(nonce);
-    mac.update(ciphertext);
-    if mac.verify_slice(tag).is_err() {
-        return Err("Secret authentication failed");
-    }
-    let plain = xor_keystream(&enc_key, ciphertext);
+    let (nonce_bytes, ciphertext) = blob.split_at(12);
+    let key = derive_aes_key(master_key);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid key")?;
+    let nonce = Nonce::from_slice(nonce_bytes);
+    let plain = cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| "Secret authentication failed")?;
     String::from_utf8(plain).map_err(|_| "Invalid UTF-8 in decrypted secret")
 }
 

@@ -10,6 +10,17 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--healthcheck") {
+        let port = std::env::var("AGENTGATE_PORT").unwrap_or_else(|_| "8000".into());
+        let url = format!("http://127.0.0.1:{port}/healthz");
+        let ok = reqwest::get(&url)
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
     let settings = Settings::from_env();
 
     if args.iter().any(|a| a == "--stdio") {
@@ -28,14 +39,21 @@ async fn main() {
         );
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
-        serve_stdio(&gateway, "default", "support-bot", &PolicyDocument::default(), stdin.lock(), stdout.lock())
-            .await
-            .expect("stdio serve");
+        serve_stdio(
+            &gateway,
+            "default",
+            "support-bot",
+            &PolicyDocument::default(),
+            stdin.lock(),
+            stdout.lock(),
+        )
+        .await
+        .expect("stdio serve");
         return;
     }
 
+    let addr = settings.listen_addr.clone();
     let app = create_app(settings, None, None);
-    let addr = std::env::var("AGENTGATE_LISTEN").unwrap_or_else(|_| "0.0.0.0:8000".into());
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     println!("AgentGate listening on http://{addr}");
     axum::serve(listener, app).await.expect("serve");

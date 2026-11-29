@@ -100,12 +100,14 @@ impl ApprovalService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn request_approval(
         &self,
         tenant_id: &str,
         tool_call_id: &str,
         agent_id: &str,
         tool_name: &str,
+        args_hash: &str,
         args_redacted: &Value,
         risk_reason: &str,
         timeout_s: i64,
@@ -116,6 +118,7 @@ impl ApprovalService {
             tool_call_id,
             agent_id,
             tool_name,
+            args_hash,
             args_redacted,
             risk_reason,
             &temp_hash,

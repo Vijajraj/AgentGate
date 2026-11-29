@@ -59,11 +59,12 @@ async fn oauth_authorize(
     require_role(&auth, &["admin", "operator"])?;
     let code = state.admin_service.oauth_authorize(
         &auth.tenant_id,
+        &auth.role,
         &body.client_id,
         &body.code_challenge,
         &body.scope,
         body.role,
-    );
+    )?;
     Ok(Json(json!({ "code": code })))
 }
 
