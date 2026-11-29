@@ -1,21 +1,21 @@
-# AgentGate
+# AgentGate (Rust)
 
 **Drop-in security layer for AI chatbots and agents: Content Guardrails + MCP Action Gate.**
 
-> Built for SMEs and agencies (with first-class Indian PII detection for Aadhaar, PAN, GSTIN, UPI, and phone numbers), featuring human-in-the-loop approvals for risky MCP tool calls, tool-poisoning protection, and a unified policy & audit engine.
+> Built in Rust (`axum`, `tokio`, `rusqlite`) for SMEs and agencies, with first-class Indian PII detection (Aadhaar with Verhoeff checksum, PAN, GSTIN, UPI IDs, phone numbers), human-in-the-loop approvals, tool-poisoning quarantine, OAuth 2.1 PKCE, RBAC, idempotency, and webhook DLQ.
 
 ## Quickstart
 
 ```bash
-pip install -e ".[dev]"
-uvicorn agentgate.api.app:app --reload --port 8000
+cargo run --release
+# or MCP stdio mode:
+cargo run --release -- --stdio
 ```
 
-Run tests and the attack-and-defend benchmark:
+Run tests:
 
 ```bash
-pytest -q
-python -m bench.run_bench
+cargo test
 ```
 
 See [SPEC-combined.md](SPEC-combined.md) for the full architecture and API specification.

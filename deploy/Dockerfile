@@ -1,9 +1,11 @@
-FROM python:3.12-slim
-
+FROM rust:1.83-slim AS builder
 WORKDIR /app
-COPY pyproject.toml README.md ./
-COPY agentgate ./agentgate
-RUN pip install --no-cache-dir .
+COPY Cargo.toml ./
+COPY src ./src
+RUN cargo build --release
 
+FROM debian:bookworm-slim
+WORKDIR /app
+COPY --from=builder /app/target/release/agentgate /usr/local/bin/agentgate
 EXPOSE 8000
-CMD ["uvicorn", "agentgate.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["agentgate"]
