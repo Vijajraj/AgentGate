@@ -5,7 +5,6 @@
   "description": "AgentGate MCP gateway and tool hooks for Codex.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Vijajraj/AgentGate",
-  "mcpServers": "./mcp.json",
   "extensions": {
     "com.openai": {
       "hooks": "./hooks/hooks.json",

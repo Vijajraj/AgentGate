@@ -91,7 +91,7 @@ fn test_codex_plugin_and_marketplace_manifests() {
     )
     .unwrap();
     assert!(plugin.get("hooks").is_none());
-    assert_eq!(plugin["mcpServers"], "./mcp.json");
+    assert!(plugin.get("mcpServers").is_none());
     assert_eq!(plugin["extensions"]["com.openai"]["hooks"], "./hooks/hooks.json");
 
     let compat: serde_json::Value = serde_json::from_str(
@@ -104,6 +104,7 @@ fn test_codex_plugin_and_marketplace_manifests() {
         &std::fs::read_to_string(root.join("integrations/codex/mcp.json")).unwrap(),
     )
     .unwrap();
+    assert_eq!(mcp["$schema"], "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json");
     assert_eq!(mcp["mcpServers"]["agentgate"]["type"], "streamable-http");
     assert_eq!(mcp["mcpServers"]["agentgate"]["bearer_token_env_var"], "AGENTGATE_API_KEY");
 
