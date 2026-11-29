@@ -70,6 +70,13 @@ async fn test_idempotency_concurrency_and_pagination() {
     assert_eq!(r1["call_id"], r2["call_id"]);
     assert_eq!(req_json(&app, Method::GET, "/v1/audit", Some("ag_test_admin"), &[], None).await.2["total"], 1);
 
+    // Reusing the same Idempotency-Key with a DIFFERENT payload must return 409 Conflict
+    let (st_conflict, _, _) = req_json(
+        &app, Method::POST, "/v1/scan/tool-call", Some("ag_test_admin"), &[("Idempotency-Key", "idem-1")],
+        Some(json!({ "agent_id": "b", "tool_name": "different_tool", "arguments": {} })),
+    ).await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+
     req_json(&app, Method::POST, "/v1/scan/tool-call", Some("ag_test_admin"), &[], Some(json!({ "agent_id": "b", "tool_name": "y", "arguments": {} }))).await;
     req_json(&app, Method::POST, "/v1/scan/tool-call", Some("ag_test_admin"), &[], Some(json!({ "agent_id": "b", "tool_name": "z", "arguments": {} }))).await;
     let (_, _, p1) = req_json(&app, Method::GET, "/v1/audit?limit=2&offset=0", Some("ag_test_admin"), &[], None).await;
@@ -115,6 +122,19 @@ async fn test_rate_limiting_and_webhook_dlq() {
     let (st, hdrs, _) = req_json(&app, Method::POST, "/v1/scan/input", Some("ag_test_admin"), &[], Some(json!({ "text": "c" }))).await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(hdrs.get("retry-after").unwrap(), "60");
+
+    // Unified validation: invalid webhook URL rejected with 400
+    assert_eq!(
+        req_json(&app, Method::POST, "/v1/webhooks", Some("ag_test_admin"), &[], Some(json!({ "url": "ftp://bad", "events": ["x"] }))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Stateless rate limiting persists across a fresh app instance sharing the same DB
+    let app2 = make_test_app(&dir.path().join("wh.db").to_string_lossy(), 2, None, Some(wh_sender.clone()));
+    assert_eq!(
+        req_json(&app2, Method::POST, "/v1/scan/input", Some("ag_test_admin"), &[], Some(json!({ "text": "d" }))).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
 
     let (_, _, wh) = req_json(&app, Method::POST, "/v1/webhooks", Some("ag_test_admin"), &[], Some(json!({ "url": "http://hook.local/ev", "events": ["approval.requested"] }))).await;
     req_json(&app, Method::PUT, "/v1/policies/default", Some("ag_test_admin"), &[], Some(json!({

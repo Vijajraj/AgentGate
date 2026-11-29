@@ -123,10 +123,23 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     idem_key TEXT NOT NULL,
     method TEXT NOT NULL,
     path TEXT NOT NULL,
+    request_hash TEXT NOT NULL DEFAULT '',
     status_code INTEGER NOT NULL,
     response_json TEXT NOT NULL,
     created_at REAL NOT NULL,
     PRIMARY KEY (tenant_id, idem_key, method, path)
+);
+CREATE TABLE IF NOT EXISTS rate_limit_events (
+    tenant_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rate_limit_sessions (
+    tenant_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, agent_id, session_id)
 );
 CREATE TABLE IF NOT EXISTS oauth_codes (
     code TEXT PRIMARY KEY,
@@ -151,4 +164,5 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 CREATE INDEX IF NOT EXISTS idx_tool_calls_tc ON tool_calls (tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_approvals_ts ON approvals (tenant_id, status);
 CREATE INDEX IF NOT EXISTS idx_wh_deliv_dlq ON webhook_deliveries (tenant_id, status);
+CREATE INDEX IF NOT EXISTS idx_rl_events ON rate_limit_events (tenant_id, agent_id, ts);
 "#;

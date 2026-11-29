@@ -101,6 +101,13 @@ pub struct WebhookDeliveryRecord {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum IdempotencyLookup {
+    Miss,
+    Hit(u16, Value),
+    Conflict,
+}
+
 pub struct Database {
     pub conn: Mutex<Connection>,
 }
@@ -684,28 +691,112 @@ impl Database {
         .collect()
     }
 
-    pub fn get_idempotency(&self, tenant_id: &str, idem_key: &str, method: &str, path: &str) -> Option<(u16, Value)> {
+    pub fn get_idempotency(
+        &self,
+        tenant_id: &str,
+        idem_key: &str,
+        method: &str,
+        path: &str,
+        request_hash: &str,
+    ) -> IdempotencyLookup {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT status_code, response_json FROM idempotency_keys WHERE tenant_id = ?1 AND idem_key = ?2 AND method = ?3 AND path = ?4",
-            params![tenant_id, idem_key, method, path],
-            |r| {
-                let code: u16 = r.get(0)?;
-                let body_s: String = r.get(1)?;
-                Ok((code, serde_json::from_str(&body_s).unwrap_or(Value::Null)))
-            },
-        )
-        .optional()
-        .unwrap_or(None)
+        let row: Option<(String, u16, String)> = conn
+            .query_row(
+                "SELECT request_hash, status_code, response_json FROM idempotency_keys WHERE tenant_id = ?1 AND idem_key = ?2 AND method = ?3 AND path = ?4",
+                params![tenant_id, idem_key, method, path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        match row {
+            None => IdempotencyLookup::Miss,
+            Some((stored_hash, code, body_s)) => {
+                if !stored_hash.is_empty() && stored_hash != request_hash {
+                    IdempotencyLookup::Conflict
+                } else {
+                    IdempotencyLookup::Hit(code, serde_json::from_str(&body_s).unwrap_or(Value::Null))
+                }
+            }
+        }
     }
 
-    pub fn save_idempotency(&self, tenant_id: &str, idem_key: &str, method: &str, path: &str, status_code: u16, body: &Value) {
+    pub fn save_idempotency(
+        &self,
+        tenant_id: &str,
+        idem_key: &str,
+        method: &str,
+        path: &str,
+        request_hash: &str,
+        status_code: u16,
+        body: &Value,
+    ) {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
-            "INSERT OR IGNORE INTO idempotency_keys (tenant_id, idem_key, method, path, status_code, response_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![tenant_id, idem_key, method, path, status_code, serde_json::to_string(body).unwrap(), now_unix_secs()],
+            "INSERT OR IGNORE INTO idempotency_keys (tenant_id, idem_key, method, path, request_hash, status_code, response_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                tenant_id,
+                idem_key,
+                method,
+                path,
+                request_hash,
+                status_code,
+                serde_json::to_string(body).unwrap(),
+                now_unix_secs()
+            ],
         );
+    }
+
+    pub fn check_and_record_rate_limit(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        calls_per_minute: usize,
+        calls_per_session: usize,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let now = now_unix_secs();
+        let cutoff = now - 60.0;
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM rate_limit_events WHERE ts < ?1", params![cutoff]);
+
+        if let Some(sid) = session_id {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count FROM rate_limit_sessions WHERE tenant_id = ?1 AND agent_id = ?2 AND session_id = ?3",
+                    params![tenant_id, agent_id, sid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(0);
+            if count as usize >= calls_per_session {
+                return Err(format!("rate_limit:calls_per_session({calls_per_session})"));
+            }
+            conn.execute(
+                "INSERT INTO rate_limit_sessions (tenant_id, agent_id, session_id, count) VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT(tenant_id, agent_id, session_id) DO UPDATE SET count = count + 1",
+                params![tenant_id, agent_id, sid],
+            )
+            .unwrap();
+        }
+
+        let recent: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM rate_limit_events WHERE tenant_id = ?1 AND agent_id = ?2 AND ts >= ?3",
+                params![tenant_id, agent_id, cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if recent as usize >= calls_per_minute {
+            return Err(format!("rate_limit:calls_per_minute({calls_per_minute})"));
+        }
+        conn.execute(
+            "INSERT INTO rate_limit_events (tenant_id, agent_id, ts) VALUES (?1, ?2, ?3)",
+            params![tenant_id, agent_id, now],
+        )
+        .unwrap();
+        Ok(())
     }
 
     pub fn create_webhook(&self, tenant_id: &str, url: &str, events: &[String], secret_hash: &str) -> Value {

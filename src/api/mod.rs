@@ -8,21 +8,19 @@ use std::sync::Arc;
 
 use crate::approvals::{ApprovalService, ReqwestWebhookSender, WebhookSender};
 use crate::config::Settings;
-use crate::detectors::guard::ContentGuard;
 use crate::gateway::mcp_proxy::{McpGateway, ReqwestRpcClient, UpstreamRpcClient};
 use crate::gateway::oauth::OAuthService;
-use crate::gateway::rate_limit::RateLimiter;
+use crate::services::{admin_service::AdminService, scan_service::ScanService};
 use crate::storage::db::Database;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
-    pub guard: ContentGuard,
     pub approvals: Arc<ApprovalService>,
     pub gateway: Arc<McpGateway>,
     pub oauth: Arc<OAuthService>,
-    pub scan_limiter: Arc<RateLimiter>,
-    pub scan_rate_limit_per_min: usize,
+    pub scan_service: Arc<ScanService>,
+    pub admin_service: Arc<AdminService>,
 }
 
 pub fn create_app(
@@ -48,15 +46,24 @@ pub fn create_app(
         rpc,
     ));
     let oauth = Arc::new(OAuthService::new(Arc::clone(&db)));
+    let scan_service = Arc::new(ScanService::new(
+        Arc::clone(&db),
+        Arc::clone(&gateway),
+        settings.scan_rate_limit_per_min,
+    ));
+    let admin_service = Arc::new(AdminService::new(
+        Arc::clone(&db),
+        Arc::clone(&approvals),
+        Arc::clone(&oauth),
+    ));
 
     let state = AppState {
         db,
-        guard: ContentGuard,
         approvals,
         gateway,
         oauth,
-        scan_limiter: Arc::new(RateLimiter::default()),
-        scan_rate_limit_per_min: settings.scan_rate_limit_per_min,
+        scan_service,
+        admin_service,
     };
 
     Router::new()

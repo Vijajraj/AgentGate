@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -8,14 +8,18 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{
-    deps::{require_role, ApiError, AuthUser},
+    deps::{
+        check_idempotency, request_payload_hash, require_role, save_idempotency, validate_input,
+        ApiError, AuthUser,
+    },
     schemas::{
-        CreateKeyRequest, CreateTenantRequest, CreateWebhookRequest, OAuthAuthorizeRequest, OAuthTokenRequest,
+        CreateKeyRequest, CreateTenantRequest, CreateWebhookRequest, OAuthAuthorizeRequest,
+        OAuthTokenRequest,
     },
     AppState,
 };
+use crate::domain::types::PaginationParams;
 use crate::policies::schema::PolicyDocument;
-use crate::security::{generate_api_key, hash_secret};
 
 #[derive(Debug, Deserialize)]
 pub struct AuditQuery {
@@ -53,12 +57,12 @@ async fn oauth_authorize(
     Json(body): Json<OAuthAuthorizeRequest>,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin", "operator"])?;
-    let code = state.oauth.issue_authorization_code(
+    let code = state.admin_service.oauth_authorize(
         &auth.tenant_id,
         &body.client_id,
         &body.code_challenge,
         &body.scope,
-        &body.role,
+        body.role,
     );
     Ok(Json(json!({ "code": code })))
 }
@@ -67,67 +71,50 @@ async fn oauth_token(
     State(state): State<AppState>,
     Json(body): Json<OAuthTokenRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let res = if body.grant_type == "authorization_code" {
-        let code = body
-            .code
-            .as_deref()
-            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "missing_code"))?;
-        let verifier = body
-            .code_verifier
-            .as_deref()
-            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "missing_verifier"))?;
-        state
-            .oauth
-            .exchange_code(code, &body.client_id, verifier)
-            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e))?
-    } else if body.grant_type == "refresh_token" {
-        let rt = body
-            .refresh_token
-            .as_deref()
-            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "missing_refresh_token"))?;
-        state
-            .oauth
-            .refresh_access_token(rt, &body.client_id)
-            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e))?
-    } else {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "unsupported_grant_type"));
-    };
+    let res = state.admin_service.oauth_token(
+        body.grant_type,
+        &body.client_id,
+        body.code.as_deref(),
+        body.code_verifier.as_deref(),
+        body.refresh_token.as_deref(),
+    )?;
     Ok(Json(res))
 }
 
 async fn create_tenant(
     State(state): State<AppState>,
     AuthUser(auth): AuthUser,
+    headers: HeaderMap,
     Json(body): Json<CreateTenantRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_role(&auth, &["admin"])?;
-    let mut tenant = state.db.create_tenant(&body.name, &body.tier);
-    let tid = tenant["id"].as_str().unwrap().to_string();
-    let (raw, prefix, khash) = generate_api_key("ag_live_");
-    state
-        .db
-        .create_api_key(&tid, "tenant-admin", &prefix, &khash, None, "admin");
-    tenant["api_key"] = json!(raw);
-    Ok(Json(tenant))
+    validate_input(&body)?;
+    let req_hash = request_payload_hash(&body);
+    if let Some(cached) = check_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/tenants", &req_hash)? {
+        return Ok(cached);
+    }
+    let val = state.admin_service.create_tenant(&body.name, body.tier);
+    save_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/tenants", &req_hash, StatusCode::OK, &val);
+    Ok((StatusCode::OK, Json(val)))
 }
 
 async fn create_key(
     State(state): State<AppState>,
     AuthUser(auth): AuthUser,
+    headers: HeaderMap,
     Json(body): Json<CreateKeyRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_role(&auth, &["admin"])?;
-    let (raw, prefix, khash) = generate_api_key("ag_live_");
-    let mut rec = state.db.create_api_key(
-        &auth.tenant_id,
-        &body.name,
-        &prefix,
-        &khash,
-        body.agent_id.as_deref(),
-        &body.role,
-    );
-    rec["api_key"] = json!(raw);
-    Ok(Json(rec))
+    validate_input(&body)?;
+    let req_hash = request_payload_hash(&body);
+    if let Some(cached) = check_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/keys", &req_hash)? {
+        return Ok(cached);
+    }
+    let val = state
+        .admin_service
+        .create_key(&auth.tenant_id, &body.name, body.agent_id.as_deref(), body.role);
+    save_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/keys", &req_hash, StatusCode::OK, &val);
+    Ok((StatusCode::OK, Json(val)))
 }
 
 async fn delete_key(
@@ -136,9 +123,7 @@ async fn delete_key(
     Path(key_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin"])?;
-    if !state.db.revoke_api_key(&auth.tenant_id, &key_id) {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "invalid_request", "Key not found"));
-    }
+    state.admin_service.revoke_key(&auth.tenant_id, &key_id)?;
     Ok(Json(json!({ "revoked": true })))
 }
 
@@ -148,26 +133,17 @@ async fn get_policy_endpoint(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin", "operator", "readonly"])?;
-    if let Some(pol) = state.db.get_policy(&auth.tenant_id, &name) {
-        return Ok(Json(pol));
-    }
-    let def = PolicyDocument {
-        name: name.clone(),
-        ..Default::default()
-    };
-    Ok(Json(json!({ "name": name, "document": def })))
+    Ok(Json(state.admin_service.get_policy(&auth.tenant_id, &name)))
 }
 
 async fn put_policy_endpoint(
     State(state): State<AppState>,
     AuthUser(auth): AuthUser,
     Path(name): Path<String>,
-    Json(mut doc): Json<PolicyDocument>,
+    Json(doc): Json<PolicyDocument>,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin"])?;
-    doc.name = name.clone();
-    let val = serde_json::to_value(doc).unwrap();
-    Ok(Json(state.db.upsert_policy(&auth.tenant_id, &name, &val)))
+    Ok(Json(state.admin_service.put_policy(&auth.tenant_id, &name, doc)))
 }
 
 async fn get_audit(
@@ -176,26 +152,19 @@ async fn get_audit(
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin", "operator", "readonly"])?;
-    let limit = q.limit.clamp(1, 500);
-    let (items, total) = state.db.query_audit_paginated(
+    let page = state.admin_service.query_audit(
         &auth.tenant_id,
         q.agent_id.as_deref(),
         q.tool_name.as_deref(),
         q.verdict.as_deref(),
-        limit,
-        q.offset,
+        PaginationParams::new(q.limit, q.offset, 500),
     );
-    let next_offset = if q.offset + limit < total {
-        Some(q.offset + limit)
-    } else {
-        None
-    };
     Ok(Json(json!({
-        "tool_calls": items,
-        "total": total,
-        "limit": limit,
-        "offset": q.offset,
-        "next_offset": next_offset,
+        "tool_calls": page.items,
+        "total": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+        "next_offset": page.next_offset,
     })))
 }
 
@@ -204,22 +173,26 @@ async fn get_usage(
     AuthUser(auth): AuthUser,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin", "operator", "readonly"])?;
-    let usage = state.db.get_usage(&auth.tenant_id);
-    Ok(Json(json!({ "usage": usage })))
+    Ok(Json(json!({ "usage": state.db.get_usage(&auth.tenant_id) })))
 }
 
 async fn create_webhook(
     State(state): State<AppState>,
     AuthUser(auth): AuthUser,
+    headers: HeaderMap,
     Json(body): Json<CreateWebhookRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_role(&auth, &["admin"])?;
-    Ok(Json(state.db.create_webhook(
-        &auth.tenant_id,
-        &body.url,
-        &body.events,
-        &hash_secret(&body.url),
-    )))
+    validate_input(&body)?;
+    let req_hash = request_payload_hash(&body);
+    if let Some(cached) = check_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/webhooks", &req_hash)? {
+        return Ok(cached);
+    }
+    let val = state
+        .admin_service
+        .create_webhook(&auth.tenant_id, &body.url, &body.events);
+    save_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/webhooks", &req_hash, StatusCode::OK, &val);
+    Ok((StatusCode::OK, Json(val)))
 }
 
 async fn list_webhook_dlq(
@@ -227,8 +200,7 @@ async fn list_webhook_dlq(
     AuthUser(auth): AuthUser,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin", "operator"])?;
-    let deliveries = state.db.list_webhook_dlq(&auth.tenant_id);
-    Ok(Json(json!({ "deliveries": deliveries })))
+    Ok(Json(json!({ "deliveries": state.db.list_webhook_dlq(&auth.tenant_id) })))
 }
 
 async fn replay_webhook_dlq(

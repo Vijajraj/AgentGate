@@ -1,14 +1,18 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Deserialize)]
+use crate::domain::types::{
+    validate_http_url, ApprovalDecision, OAuthGrantType, Role, TenantTier, Validate,
+};
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ScanTextRequest {
     pub text: String,
     #[serde(default = "default_pol")]
     pub policy_name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ScanToolCallRequest {
     pub agent_id: String,
     pub tool_name: String,
@@ -20,56 +24,93 @@ pub struct ScanToolCallRequest {
     pub approval_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct UpstreamCreateRequest {
     pub name: String,
     pub url: String,
     pub auth_header: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl Validate for UpstreamCreateRequest {
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("Upstream name cannot be empty".into());
+        }
+        validate_http_url(&self.url)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ApprovalDecisionRequest {
-    pub decision: String,
+    pub decision: ApprovalDecision,
     #[serde(default)]
     pub note: String,
     #[serde(default = "default_owner")]
     pub decided_by: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CreateKeyRequest {
     pub name: String,
     pub agent_id: Option<String>,
-    #[serde(default = "default_admin")]
-    pub role: String,
+    #[serde(default)]
+    pub role: Role,
 }
 
-#[derive(Debug, Deserialize)]
+impl Validate for CreateKeyRequest {
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("Key name cannot be empty".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CreateTenantRequest {
     pub name: String,
-    #[serde(default = "default_free")]
-    pub tier: String,
+    #[serde(default)]
+    pub tier: TenantTier,
 }
 
-#[derive(Debug, Deserialize)]
+impl Validate for CreateTenantRequest {
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("Tenant name cannot be empty".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CreateWebhookRequest {
     pub url: String,
     pub events: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl Validate for CreateWebhookRequest {
+    fn validate(&self) -> Result<(), String> {
+        validate_http_url(&self.url)?;
+        if self.events.is_empty() {
+            return Err("At least one webhook event is required".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OAuthAuthorizeRequest {
     pub client_id: String,
     pub code_challenge: String,
     #[serde(default = "default_scope")]
     pub scope: String,
-    #[serde(default = "default_agent")]
-    pub role: String,
+    #[serde(default = "default_agent_role")]
+    pub role: Role,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OAuthTokenRequest {
-    pub grant_type: String,
+    pub grant_type: OAuthGrantType,
     pub client_id: String,
     pub code: Option<String>,
     pub code_verifier: Option<String>,
@@ -85,15 +126,9 @@ fn default_obj() -> Value {
 fn default_owner() -> String {
     "owner".into()
 }
-fn default_admin() -> String {
-    "admin".into()
-}
-fn default_free() -> String {
-    "free".into()
-}
 fn default_scope() -> String {
     "mcp:tools".into()
 }
-fn default_agent() -> String {
-    "agent".into()
+fn default_agent_role() -> Role {
+    Role::Agent
 }

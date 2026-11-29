@@ -7,10 +7,11 @@ use axum::{
 use serde_json::Value;
 
 use crate::api::{
-    deps::{check_idempotency, enforce_scan_rate, load_policy, require_role, save_idempotency, ApiError, AuthUser},
+    deps::{check_idempotency, request_payload_hash, require_role, save_idempotency, ApiError, AuthUser},
     schemas::{ScanTextRequest, ScanToolCallRequest},
     AppState,
 };
+use crate::domain::types::ScanDirection;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -19,29 +20,22 @@ pub fn router() -> Router<AppState> {
         .route("/v1/scan/tool-call", post(scan_tool_call))
 }
 
-fn run_text_scan(
+fn handle_text_scan(
     state: &AppState,
     tenant_id: &str,
-    direction: &str,
+    direction: ScanDirection,
     headers: &HeaderMap,
     path: &str,
     body: ScanTextRequest,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    enforce_scan_rate(state, tenant_id)?;
-    if let Some(cached) = check_idempotency(state, tenant_id, headers, "POST", path) {
+    let req_hash = request_payload_hash(&body);
+    if let Some(cached) = check_idempotency(state, tenant_id, headers, "POST", path, &req_hash)? {
         return Ok(cached);
     }
-    let policy = load_policy(state, tenant_id, &body.policy_name);
-    let res = if direction == "input" {
-        state.guard.scan_input(&body.text, &policy)
-    } else {
-        state.guard.scan_output(&body.text, &policy)
-    };
-    state
-        .db
-        .record_scan(&res.scan_id, tenant_id, direction, &res.verdict, &res.reasons, res.latency_ms);
-    let val = serde_json::to_value(res).unwrap();
-    save_idempotency(state, tenant_id, headers, "POST", path, StatusCode::OK, &val);
+    let val = state
+        .scan_service
+        .scan_text(tenant_id, direction, &body.text, &body.policy_name)?;
+    save_idempotency(state, tenant_id, headers, "POST", path, &req_hash, StatusCode::OK, &val);
     Ok((StatusCode::OK, Json(val)))
 }
 
@@ -52,7 +46,7 @@ async fn scan_input(
     Json(body): Json<ScanTextRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_role(&auth, &["admin", "operator", "agent"])?;
-    run_text_scan(&state, &auth.tenant_id, "input", &headers, "/v1/scan/input", body)
+    handle_text_scan(&state, &auth.tenant_id, ScanDirection::Input, &headers, "/v1/scan/input", body)
 }
 
 async fn scan_output(
@@ -62,7 +56,7 @@ async fn scan_output(
     Json(body): Json<ScanTextRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_role(&auth, &["admin", "operator", "agent"])?;
-    run_text_scan(&state, &auth.tenant_id, "output", &headers, "/v1/scan/output", body)
+    handle_text_scan(&state, &auth.tenant_id, ScanDirection::Output, &headers, "/v1/scan/output", body)
 }
 
 async fn scan_tool_call(
@@ -72,22 +66,22 @@ async fn scan_tool_call(
     Json(body): Json<ScanToolCallRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_role(&auth, &["admin", "operator", "agent"])?;
-    if let Some(cached) = check_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/scan/tool-call") {
+    let req_hash = request_payload_hash(&body);
+    if let Some(cached) = check_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/scan/tool-call", &req_hash)? {
         return Ok(cached);
     }
-    let policy = load_policy(&state, &auth.tenant_id, &body.policy_name);
     let res = state
-        .gateway
-        .evaluate_tool_call(
+        .scan_service
+        .scan_tool_call(
             &auth.tenant_id,
             &body.agent_id,
             &body.tool_name,
             &body.arguments,
-            &policy,
+            &body.policy_name,
             body.session_id.as_deref(),
             body.approval_id.as_deref(),
         )
         .await;
-    save_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/scan/tool-call", StatusCode::OK, &res);
+    save_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/scan/tool-call", &req_hash, StatusCode::OK, &res);
     Ok((StatusCode::OK, Json(res)))
 }

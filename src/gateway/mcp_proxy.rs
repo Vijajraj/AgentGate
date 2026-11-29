@@ -113,10 +113,10 @@ impl McpGateway {
         rpc_client: Arc<dyn UpstreamRpcClient>,
     ) -> Self {
         Self {
-            db,
+            db: Arc::clone(&db),
             guard: ContentGuard,
             approvals,
-            rate_limiter: RateLimiter::default(),
+            rate_limiter: RateLimiter::new(db),
             master_key,
             rpc_client,
         }

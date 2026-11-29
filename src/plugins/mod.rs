@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use crate::domain::types::Validate;
 use crate::security::{decrypt_secret, encrypt_secret};
 
 static RE_SEMVER: LazyLock<Regex> =
@@ -51,6 +52,12 @@ fn default_themes() -> Vec<String> {
 }
 fn default_true() -> bool {
     true
+}
+
+impl Validate for PluginManifest {
+    fn validate(&self) -> Result<(), String> {
+        validate_manifest(self)
+    }
 }
 
 pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {

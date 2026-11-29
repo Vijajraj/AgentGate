@@ -14,6 +14,7 @@ use crate::api::{
     schemas::ApprovalDecisionRequest,
     AppState,
 };
+use crate::domain::types::{ApprovalDecision, PaginationParams};
 
 #[derive(Debug, Deserialize)]
 pub struct ListApprovalsQuery {
@@ -41,21 +42,17 @@ async fn list_approvals(
     Query(q): Query<ListApprovalsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin", "operator", "readonly"])?;
-    let all = state.db.list_approvals(&auth.tenant_id, q.status.as_deref());
-    let total = all.len();
-    let limit = q.limit.clamp(1, 200);
-    let page: Vec<_> = all.into_iter().skip(q.offset).take(limit).collect();
-    let next_offset = if q.offset + limit < total {
-        Some(q.offset + limit)
-    } else {
-        None
-    };
+    let page = state.admin_service.list_approvals(
+        &auth.tenant_id,
+        q.status.as_deref(),
+        PaginationParams::new(q.limit, q.offset, 200),
+    );
     Ok(Json(json!({
-        "approvals": page,
-        "total": total,
-        "limit": limit,
-        "offset": q.offset,
-        "next_offset": next_offset,
+        "approvals": page.items,
+        "total": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+        "next_offset": page.next_offset,
     })))
 }
 
@@ -66,63 +63,24 @@ async fn decide_approval(
     Json(body): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<Value>, ApiError> {
     require_role(&auth, &["admin", "operator"])?;
-    if body.decision != "approve" && body.decision != "deny" {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Decision must be approve or deny",
-        ));
-    }
-    let rec = state
-        .approvals
-        .decide_by_id(&auth.tenant_id, &approval_id, &body.decision, &body.decided_by, &body.note)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "invalid_request", "Approval not found"))?;
-    if rec.already_decided {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "invalid_request",
-            format!("Approval already {}", rec.status),
-        ));
-    }
+    let rec = state.admin_service.decide_approval(
+        &auth.tenant_id,
+        &approval_id,
+        body.decision,
+        &body.decided_by,
+        &body.note,
+    )?;
     Ok(Json(serde_json::to_value(rec).unwrap()))
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
 }
 
 async fn approval_page(
     State(state): State<AppState>,
     Path(signed_token): Path<String>,
 ) -> (StatusCode, Html<String>) {
-    let Some(aid) = state.approvals.resolve_token(&signed_token) else {
-        return (StatusCode::BAD_REQUEST, Html("<h1>Invalid or expired approval link</h1>".into()));
-    };
-    let safe_token = html_escape(&signed_token);
-    let safe_aid = html_escape(&aid);
-    let html = format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-        <style>
-          :root {{ color-scheme: light dark; --bg:#ffffff; --fg:#111827; --card:#f9fafb; --border:#e5e7eb; }}
-          @media (prefers-color-scheme: dark) {{ :root {{ --bg:#0f172a; --fg:#f8fafc; --card:#1e293b; --border:#334155; }} }}
-          body {{ font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg); max-width:480px; margin:32px auto; padding:16px; }}
-          .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px; }}
-          button {{ padding:10px 20px; border:0; border-radius:8px; color:#fff; cursor:pointer; font-weight:600; }}
-          .approve {{ background:#16a34a; }} .deny {{ background:#dc2626; margin-left:8px; }}
-        </style></head>
-        <body><div class="card">
-        <h2>AgentGate Approval Request</h2>
-        <p>Approval ID: <code>{safe_aid}</code></p>
-        <form method="post" action="/a/{safe_token}">
-          <button class="approve" name="decision" value="approve">Approve</button>
-          <button class="deny" name="decision" value="deny">Deny</button>
-        </form></div></body></html>"#
-    );
-    (StatusCode::OK, Html(html))
+    match state.admin_service.render_approval_html(&signed_token) {
+        Ok(html) => (StatusCode::OK, Html(html)),
+        Err(err_html) => (StatusCode::BAD_REQUEST, Html(err_html)),
+    }
 }
 
 async fn approval_submit(
@@ -135,7 +93,7 @@ async fn approval_submit(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let decision = if ctype.contains("application/json") {
+    let raw_decision = if ctype.contains("application/json") {
         let v: Value = serde_json::from_slice(&body)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "Invalid JSON"))?;
         v.get("decision").and_then(|d| d.as_str()).unwrap_or("deny").to_string()
@@ -147,23 +105,8 @@ async fn approval_submit(
             .map(|(_, v)| v.to_string())
             .unwrap_or_else(|| "deny".into())
     };
-    if decision != "approve" && decision != "deny" {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Decision must be approve or deny",
-        ));
-    }
-    let rec = state
-        .approvals
-        .decide_by_token(&signed_token, &decision, "one_tap_link", "")
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "Invalid or expired approval token"))?;
-    if rec.already_decided {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "invalid_request",
-            format!("Approval already {}", rec.status),
-        ));
-    }
+    let decision = ApprovalDecision::parse_str(&raw_decision)
+        .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", m))?;
+    let rec = state.admin_service.submit_approval_token(&signed_token, decision)?;
     Ok(Json(json!({ "id": rec.id, "status": rec.status })))
 }

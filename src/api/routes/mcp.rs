@@ -2,13 +2,16 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, post},
     Json, Router,
 };
 use serde_json::{json, Value};
 
 use crate::api::{
-    deps::{check_idempotency, get_header, load_policy, require_role, save_idempotency, ApiError, AuthUser},
+    deps::{
+        check_idempotency, get_header, request_payload_hash, require_role, save_idempotency,
+        validate_input, ApiError, AuthUser,
+    },
     schemas::UpstreamCreateRequest,
     AppState,
 };
@@ -20,7 +23,6 @@ pub fn router() -> Router<AppState> {
         .route("/v1/upstreams/{upstream_id}/refresh", post(refresh_upstream))
         .route("/v1/upstreams/{upstream_id}/tools/{tool_name}/approve", post(approve_tool))
         .route("/v1/upstreams/{upstream_id}", delete(delete_upstream))
-        .route("/v1/upstreams/{upstream_id}/_get", get(list_upstreams))
 }
 
 async fn mcp_proxy(
@@ -32,7 +34,8 @@ async fn mcp_proxy(
 ) -> Result<Response, ApiError> {
     require_role(&auth, &["admin", "operator", "agent"])?;
     let path = format!("/mcp/{agent_id}");
-    if let Some((st, body)) = check_idempotency(&state, &auth.tenant_id, &headers, "POST", &path) {
+    let req_hash = request_payload_hash(&rpc_payload);
+    if let Some((st, body)) = check_idempotency(&state, &auth.tenant_id, &headers, "POST", &path, &req_hash)? {
         return Ok((st, body).into_response());
     }
 
@@ -40,7 +43,7 @@ async fn mcp_proxy(
     let mcp_session_id = get_header(&headers, "mcp-session-id");
     let session_id = get_header(&headers, "x-session-id").or(mcp_session_id);
     let approval_id = get_header(&headers, "x-approval-id");
-    let policy = load_policy(&state, &auth.tenant_id, policy_name);
+    let policy = state.scan_service.load_policy(&auth.tenant_id, policy_name);
 
     let Some(res) = state
         .gateway
@@ -50,7 +53,7 @@ async fn mcp_proxy(
         return Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response());
     };
 
-    save_idempotency(&state, &auth.tenant_id, &headers, "POST", &path, StatusCode::OK, &res);
+    save_idempotency(&state, &auth.tenant_id, &headers, "POST", &path, &req_hash, StatusCode::OK, &res);
     let mut resp = (StatusCode::OK, Json(res)).into_response();
     if let Some(sid) = mcp_session_id {
         if let Ok(hv) = HeaderValue::from_str(sid) {
@@ -63,13 +66,21 @@ async fn mcp_proxy(
 async fn create_upstream(
     State(state): State<AppState>,
     AuthUser(auth): AuthUser,
+    headers: HeaderMap,
     Json(body): Json<UpstreamCreateRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_role(&auth, &["admin"])?;
+    validate_input(&body)?;
+    let req_hash = request_payload_hash(&body);
+    if let Some(cached) = check_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/upstreams", &req_hash)? {
+        return Ok(cached);
+    }
     let rec = state
         .gateway
         .register_upstream(&auth.tenant_id, &body.name, &body.url, body.auth_header.as_deref());
-    Ok(Json(serde_json::to_value(rec).unwrap()))
+    let val = serde_json::to_value(rec).unwrap();
+    save_idempotency(&state, &auth.tenant_id, &headers, "POST", "/v1/upstreams", &req_hash, StatusCode::OK, &val);
+    Ok((StatusCode::OK, Json(val)))
 }
 
 async fn list_upstreams(

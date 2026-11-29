@@ -4,12 +4,14 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::api::AppState;
-use crate::policies::engine::merge_policies;
-use crate::policies::schema::PolicyDocument;
-use crate::storage::db::AuthContext;
+use crate::domain::types::Validate;
+use crate::security::hash_secret;
+use crate::services::error::DomainError;
+use crate::storage::db::{AuthContext, IdempotencyLookup};
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -28,13 +30,23 @@ impl ApiError {
             retry_after: None,
         }
     }
+}
 
-    pub fn rate_limited(retry_after: u64) -> Self {
-        Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            code: "rate_limited",
-            message: "Scan rate limit exceeded".into(),
-            retry_after: Some(retry_after),
+impl From<DomainError> for ApiError {
+    fn from(err: DomainError) -> Self {
+        match err {
+            DomainError::Unauthorized(m) => Self::new(StatusCode::UNAUTHORIZED, "unauthorized", m),
+            DomainError::Forbidden(m) => Self::new(StatusCode::FORBIDDEN, "forbidden", m),
+            DomainError::InvalidRequest(m) => Self::new(StatusCode::BAD_REQUEST, "invalid_request", m),
+            DomainError::NotFound(m) => Self::new(StatusCode::NOT_FOUND, "invalid_request", m),
+            DomainError::Conflict(m) => Self::new(StatusCode::CONFLICT, "invalid_request", m),
+            DomainError::RateLimited(ra) => Self {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "rate_limited",
+                message: "Scan rate limit exceeded".into(),
+                retry_after: Some(ra),
+            },
+            DomainError::Internal(m) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", m),
         }
     }
 }
@@ -98,19 +110,18 @@ pub fn require_role(ctx: &AuthContext, allowed: &[&str]) -> Result<(), ApiError>
     Ok(())
 }
 
-pub fn load_policy(state: &AppState, tenant_id: &str, policy_name: &str) -> PolicyDocument {
-    let Some(rec) = state.db.get_policy(tenant_id, policy_name) else {
-        return PolicyDocument {
-            name: policy_name.to_string(),
-            ..Default::default()
-        };
-    };
-    let parsed: PolicyDocument = serde_json::from_value(rec["document"].clone()).unwrap_or_default();
-    merge_policies(&[parsed])
+pub fn validate_input<T: Validate>(item: &T) -> Result<(), ApiError> {
+    item.validate()
+        .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", m))
 }
 
 pub fn get_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+pub fn request_payload_hash<T: Serialize>(body: &T) -> String {
+    let raw = serde_json::to_string(body).unwrap_or_default();
+    hash_secret(&raw)
 }
 
 pub fn check_idempotency(
@@ -119,11 +130,23 @@ pub fn check_idempotency(
     headers: &HeaderMap,
     method: &str,
     path: &str,
-) -> Option<(StatusCode, Json<Value>)> {
-    let idem_key = get_header(headers, "idempotency-key")?;
-    let (code, body) = state.db.get_idempotency(tenant_id, idem_key, method, path)?;
-    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
-    Some((status, Json(body)))
+    req_hash: &str,
+) -> Result<Option<(StatusCode, Json<Value>)>, ApiError> {
+    let Some(idem_key) = get_header(headers, "idempotency-key") else {
+        return Ok(None);
+    };
+    match state.db.get_idempotency(tenant_id, idem_key, method, path, req_hash) {
+        IdempotencyLookup::Miss => Ok(None),
+        IdempotencyLookup::Conflict => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_request",
+            "Idempotency-Key reused with a different request payload",
+        )),
+        IdempotencyLookup::Hit(code, body) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+            Ok(Some((status, Json(body))))
+        }
+    }
 }
 
 pub fn save_idempotency(
@@ -132,19 +155,13 @@ pub fn save_idempotency(
     headers: &HeaderMap,
     method: &str,
     path: &str,
+    req_hash: &str,
     status: StatusCode,
     body: &Value,
 ) {
     if let Some(idem_key) = get_header(headers, "idempotency-key") {
         state
             .db
-            .save_idempotency(tenant_id, idem_key, method, path, status.as_u16(), body);
+            .save_idempotency(tenant_id, idem_key, method, path, req_hash, status.as_u16(), body);
     }
-}
-
-pub fn enforce_scan_rate(state: &AppState, tenant_id: &str) -> Result<(), ApiError> {
-    state
-        .scan_limiter
-        .check_and_record(tenant_id, "__scan__", state.scan_rate_limit_per_min, 100_000, None)
-        .map_err(|_| ApiError::rate_limited(60))
 }
