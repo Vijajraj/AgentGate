@@ -378,7 +378,7 @@ impl McpGateway {
         let tool_policy = match agent_policy.tools.get(tool_name) {
             Some(tp) => tp.clone(),
             None => {
-                if agent_policy.default == DefaultAccess::Deny {
+                if agent_policy.default == DefaultAccess::Deny && !Self::is_builtin_tool(tool_name) {
                     return self
                         .finish_evaluation(
                             t0, &call_id, tenant_id, agent_id, session_id, tool_name, &args_hash, &args_redacted,
@@ -403,15 +403,17 @@ impl McpGateway {
                 .await;
         }
 
-        if let Some(arg_map) = arguments.as_object() {
-            let arg_reasons = self.validate_args(arg_map, &tool_policy, policy);
-            if !arg_reasons.is_empty() {
-                return self
-                    .finish_evaluation(
-                        t0, &call_id, tenant_id, agent_id, session_id, tool_name, &args_hash, &args_redacted,
-                        "block", "high", arg_reasons, None, true, None,
-                    )
-                    .await;
+        if tool_name != "agentgate_scan_text" {
+            if let Some(arg_map) = arguments.as_object() {
+                let arg_reasons = self.validate_args(arg_map, &tool_policy, policy);
+                if !arg_reasons.is_empty() {
+                    return self
+                        .finish_evaluation(
+                            t0, &call_id, tenant_id, agent_id, session_id, tool_name, &args_hash, &args_redacted,
+                            "block", "high", arg_reasons, None, true, None,
+                        )
+                        .await;
+                }
             }
         }
 
@@ -489,20 +491,103 @@ impl McpGateway {
         })
     }
 
+    fn is_builtin_tool(name: &str) -> bool {
+        matches!(name, "agentgate_scan_text" | "agentgate_check_tool_call")
+    }
+
+    fn builtin_tools() -> Vec<Value> {
+        vec![
+            json!({
+                "name": "agentgate_scan_text",
+                "description": "Scan text (prompt, file content, or tool output) for prompt injection, secrets, and PII using the active AgentGate policy.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Text to scan" },
+                        "direction": { "type": "string", "enum": ["input", "output"], "default": "input" }
+                    },
+                    "required": ["text"]
+                }
+            }),
+            json!({
+                "name": "agentgate_check_tool_call",
+                "description": "Dry-run policy and argument safety check for a planned tool call.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tool_name": { "type": "string" },
+                        "arguments": { "type": "object" }
+                    },
+                    "required": ["tool_name"]
+                }
+            }),
+        ]
+    }
+
+    async fn handle_builtin_tool(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        rpc_id: Value,
+        tool_name: &str,
+        arguments: &Value,
+        policy: &PolicyDocument,
+    ) -> Option<Value> {
+        match tool_name {
+            "agentgate_scan_text" => {
+                let text = arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let dir = arguments.get("direction").and_then(|v| v.as_str()).unwrap_or("input");
+                let scan = if dir == "output" {
+                    self.guard.scan_output(text, policy)
+                } else {
+                    self.guard.scan_input(text, policy)
+                };
+                let body = serde_json::to_string_pretty(&scan).unwrap_or_default();
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": body }]
+                    }
+                }))
+            }
+            "agentgate_check_tool_call" => {
+                let target_tool = arguments
+                    .get("tool_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let target_args = arguments.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let res = self
+                    .evaluate_tool_call(tenant_id, agent_id, target_tool, &target_args, policy, None, None)
+                    .await;
+                let body = serde_json::to_string_pretty(&res).unwrap_or_default();
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": body }]
+                    }
+                }))
+            }
+            _ => None,
+        }
+    }
+
     fn handle_tools_list(&self, tenant_id: &str, agent_id: &str, rpc_id: Value, policy: &PolicyDocument) -> Value {
         let agent_policy = policy.agents.get(agent_id).cloned().unwrap_or_else(AgentPolicy::default);
-        let visible: Vec<Value> = self
+        let is_visible = |name: &str| -> bool {
+            agent_policy
+                .tools
+                .get(name)
+                .map(|tp| tp.allow)
+                .unwrap_or(agent_policy.default == DefaultAccess::Allow)
+        };
+        let mut visible: Vec<Value> = self
             .db
             .list_tools_for_tenant(tenant_id)
             .into_iter()
             .filter(|t| t.status == "approved")
-            .filter(|t| {
-                agent_policy
-                    .tools
-                    .get(&t.tool_name)
-                    .map(|tp| tp.allow)
-                    .unwrap_or(agent_policy.default == DefaultAccess::Allow)
-            })
+            .filter(|t| is_visible(&t.tool_name))
             .map(|t| {
                 json!({
                     "name": t.tool_name,
@@ -511,6 +596,15 @@ impl McpGateway {
                 })
             })
             .collect();
+        for bt in Self::builtin_tools() {
+            if let Some(name) = bt.get("name").and_then(|v| v.as_str()) {
+                let already_present = visible.iter().any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name));
+                let allowed_builtin = agent_policy.tools.get(name).map(|tp| tp.allow).unwrap_or(true);
+                if !already_present && allowed_builtin {
+                    visible.push(bt);
+                }
+            }
+        }
         json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "tools": visible } })
     }
 
@@ -564,6 +658,12 @@ impl McpGateway {
         }
 
         let Some(t) = self.db.get_tool_for_tenant(tenant_id, tool_name) else {
+            if let Some(builtin_res) = self
+                .handle_builtin_tool(tenant_id, agent_id, rpc_id.clone(), tool_name, &arguments, policy)
+                .await
+            {
+                return builtin_res;
+            }
             return Self::mcp_tool_error(rpc_id, format!("Upstream tool '{tool_name}' not registered"));
         };
         let upstream_res = match self

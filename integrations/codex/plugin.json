@@ -8,6 +8,10 @@
   "extensions": {
     "com.openai": {
       "hooks": "./hooks/hooks.json",
+      "auth": {
+        "type": "api_key",
+        "headerScheme": "bearer"
+      },
       "interface": {
         "displayName": "AgentGate",
         "shortDescription": "Guardrails and MCP action gate for Codex",

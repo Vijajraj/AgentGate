@@ -58,6 +58,12 @@ impl IntoResponse for ApiError {
             err["retry_after"] = json!(ra);
         }
         let mut resp = (self.status, Json(json!({ "error": err }))).into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"AgentGate\""),
+            );
+        }
         if let Some(ra) = self.retry_after {
             if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
                 resp.headers_mut().insert(header::RETRY_AFTER, hv);

@@ -3,8 +3,7 @@
   "mcpServers": {
     "agentgate": {
       "type": "streamable-http",
-      "url": "http://127.0.0.1:8000/mcp/codex",
-      "bearer_token_env_var": "AGENTGATE_API_KEY"
+      "url": "http://127.0.0.1:8000/mcp/codex"
     }
   }
 }
