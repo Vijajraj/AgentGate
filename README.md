@@ -33,8 +33,17 @@ Designed for SMEs and agencies with first-class Indian PII detection, tighten-on
 - **Multi-Tenant Isolation**: Per-tenant policies, upstreams, approvals, audit logs, and usage counters.
 - **RBAC**: Scoped API keys and OAuth tokens supporting `admin`, `operator`, `agent`, and `readonly` roles.
 - **Idempotency & Rate Limits**: `Idempotency-Key` deduplication on mutating endpoints and sliding-window rate limiting (`429 rate_limited` with `Retry-After`).
-- **OAuth 2.1 PKCE**: `S256` authorization code exchange (`/oauth/authorize`, `/oauth/token`) with rotating refresh tokens.
+- **OAuth 2.1 PKCE**: `S256` authorization code exchange (`/oauth/authorize`, `/oauth/token`) with rotating refresh tokens and role-escalation guards.
 - **Tighten-Only Policy Merging**: Lower policy layers (`system -> agency -> tenant -> agent`) can only restrict rules, never loosen them.
+- **AES-256-GCM & Automatic Migrations**: Upstream credentials are encrypted at rest with `aes-gcm` (with backward-compatible legacy decryption and automatic startup migration), and SQLite schema migrations run automatically on startup.
+
+### 5. Coding Agent & IDE Integrations (`agentgate-cli`)
+- **Two Enforcement Paths**:
+  - **MCP Gateway**: Point Claude Code, Codex, Antigravity, or VS Code/Cursor/Windsurf at `/mcp/{agent_id}`.
+  - **Hooks + CLI (`agentgate-cli`)**: Local-first `PreToolUse` / `PostToolUse` hooks for built-in tools (shell, file edits, reads, web fetch) with `< 20 ms` local evaluation and optional cloud policy fallback.
+- **Coding-Agent Rule Pack**: Blocks destructive shell commands (`rm -rf ~/...`, `mkfs`, `dd`, force pushes to protected branches), protected credential paths (`.env`, `.ssh`, `id_rsa`, `.aws/credentials`, `.kube/config`, browser profiles), and self-modification of agent hooks/MCP configs; prompts approval for pipe-to-shell patterns; scans `PostToolUse` outputs for indirect prompt injection.
+- **Configurable Offline Failure Modes**: `dev_default`, `strict`, and `locked`.
+- **CLI Commands**: `agentgate-cli login`, `agentgate-cli hook --host <claude-code|codex>`, `agentgate-cli doctor`, and `agentgate-cli policy pull`.
 
 ---
 
@@ -42,21 +51,26 @@ Designed for SMEs and agencies with first-class Indian PII detection, tighten-on
 
 ```text
 src/
-  main.rs                 # HTTP server & --stdio MCP entrypoint
+  main.rs                 # HTTP server, --stdio MCP mode & --healthcheck entrypoint
+  bin/agentgate-cli.rs    # CLI binary for IDE/coding-agent hooks, login, doctor & policy pull
   lib.rs                  # Crate exports
-  config.rs               # Environment configuration
-  security.rs             # SHA-256 hashing, envelope encryption, signed approval tokens
+  config.rs               # Environment & startup secret enforcement
+  security.rs             # SHA-256 hashing, AES-256-GCM AEAD, signed approval tokens
+  domain/                 # Unified enums, pagination & Validate trait
+  services/               # Framework-agnostic ScanService & AdminService
   detectors/              # PII, secrets, injection rules, ContentGuard
   policies/               # Policy schema & tighten-only merge engine
-  storage/                # SQLite schema & thread-safe persistence
+  storage/                # SQLite schema, automatic migrations & thread-safe persistence
   approvals/              # Approval workflow, HMAC webhooks, retries & DLQ
-  gateway/                # MCP proxy, stdio transport, OAuth 2.1 PKCE, rate limiter
+  gateway/                # MCP proxy, stdio transport, OAuth 2.1 PKCE, stateless rate limiter
   plugins/                # Plugin manifest validation, lifecycle & sandboxed credentials
-  api/                    # Axum router, schemas, auth/RBAC deps, route handlers
-tests/                    # Integration & unit tests (detectors, SaaS, MCP/OAuth, plugins/evals)
+  cli/                    # Local coding-agent rule pack, host adapters & decision cache
+  api/                    # Axum router, schemas, auth/RBAC deps, thin route adapters
+integrations/             # Packages for claude-code, codex, antigravity & vscode
+tests/                    # 6 integration & unit test suites (19 tests)
 sdk-js/                   # TypeScript/JS client SDK
 deploy/                   # Dockerfile, docker-compose.yml, Caddyfile
-docs/                     # OWASP LLM Top 10 mapping, threat model, third-party licenses
+docs/                     # OWASP LLM Top 10 mapping, threat model, data handling, licenses
 bench/                    # Published benchmark results
 ```
 
@@ -108,7 +122,8 @@ docker compose up --build
 
 | Variable | Default | Description |
 |---|---|---|
-| `AGENTGATE_LISTEN` | `0.0.0.0:8000` | HTTP bind address |
+| `AGENTGATE_ENV` | `dev` | Runtime mode (`dev` or `production`) |
+| `AGENTGATE_LISTEN` | `127.0.0.1:8000` (`dev`) / `0.0.0.0:8000` (`production`) | HTTP bind address |
 | `AGENTGATE_DB_PATH` | `agentgate.db` | SQLite database file path |
 | `AGENTGATE_MASTER_KEY` | `dev-master-key-change-in-prod` | Master key for encrypting upstream credentials |
 | `AGENTGATE_TOKEN_SECRET` | `dev-token-secret-change-in-prod` | HMAC secret for signed approval tokens |
@@ -149,20 +164,24 @@ docker compose up --build
 cargo test
 ```
 
-Test suites in `tests/`:
+Test suites in `tests/` (19 tests total):
 - `detectors_and_policy.rs`: Indian PII (Verhoeff/Luhn), secrets, Base64-obfuscated injection, tighten-only policy merging.
-- `saas_compliance.rs`: OpenAPI schema, multi-tenancy, RBAC, idempotency, concurrent approvals, pagination, rate limiting, webhook DLQ.
-- `mcp_and_oauth.rs`: JSON-RPC 2.0 conformance, stdio transport, full MCP gateway flow, tool-poisoning quarantine, OAuth 2.1 PKCE.
-- `plugins_and_evals.rs`: Plugin manifest validation, lifecycle, credential sandboxing, responsive dark/light UI, AI evals and content benchmarks.
+- `saas_compliance.rs`: OpenAPI schema, multi-tenancy, RBAC, idempotency (with payload-conflict detection), concurrent approvals, pagination, stateless rate limiting, webhook DLQ.
+- `mcp_and_oauth.rs`: JSON-RPC 2.0 conformance, stdio transport, full MCP gateway flow, first-run & rug-pull tool-poisoning quarantine, single-use argument-bound approvals, OAuth 2.1 PKCE & role-escalation guards.
+- `plugins_and_evals.rs`: Plugin manifest & path-traversal validation, lifecycle, credential sandboxing, responsive dark/light approval intent UI, AI evals and content benchmarks.
+- `cli_hooks.rs`: Coding-agent local rule pack (`< 20 ms`), `PostToolUse` injection detection, `claude-code`/`codex` adapters, and `dev_default`/`strict`/`locked` offline failure modes.
+- `migrations_and_e2e.rs`: Legacy SQLite `ALTER TABLE` schema migrations, legacy v1 credential decryption & AES-256-GCM upgrade, live TCP HTTP E2E, and `agentgate-cli` subprocess tests.
 
 ---
 
 ## Documentation & License
 
 - [SPEC-combined.md](SPEC-combined.md) -- Full product and architecture specification
+- [SECURITY.md](SECURITY.md) -- Supply-chain guarantees and vulnerability reporting
+- [docs/data-handling.md](docs/data-handling.md) -- CLI/IDE data handling and privacy defaults
 - [docs/owasp-mapping.md](docs/owasp-mapping.md) -- OWASP LLM Top 10 coverage and honest non-coverage
 - [docs/threat-model.md](docs/threat-model.md) -- Service trust boundaries and mitigations
-- [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) -- Third-party dependencies and licenses
+- [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) -- Third-party Rust crate dependencies and licenses
 - [bench/RESULTS.md](bench/RESULTS.md) -- Benchmark results and known bypasses
 
 Licensed under the [Apache-2.0 License](LICENSE).
